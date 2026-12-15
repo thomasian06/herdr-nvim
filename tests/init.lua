@@ -5,15 +5,22 @@
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 
 if not vim.env.HERDR_NVIM_TEST_HOME then
-    local home = vim.fn.tempname()
+    local home = assert(vim.uv.fs_mkdtemp("/tmp/hc-nvim-XXXXXX"))
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+        callback = function()
+            vim.fn.delete(home, "rf")
+        end,
+    })
     vim.env.HERDR_NVIM_TEST_HOME = home
+    -- Separate Core session even on platforms that ignore XDG directories.
+    vim.env.HC_SESSION = "test-" .. home:sub(-6)
+    vim.env.HC_TERMINAL_ID = nil
     for _, kind in ipairs({ "CONFIG", "DATA", "STATE", "CACHE" }) do
         local dir = home .. "/" .. kind:lower()
         vim.fn.mkdir(dir, "p")
         vim.env["XDG_" .. kind .. "_HOME"] = dir
     end
 end
-vim.env.HERDR_DISABLE_SOUND = "1"
 
 -- Keep only Neovim's own runtime dirs (incl. bundled treesitter parsers),
 -- dropping any user config or installed plugins.

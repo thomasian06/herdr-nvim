@@ -1,163 +1,188 @@
 local config = require("herdr.config")
-
+local state = require("herdr.state")
+local connection = require("herdr.connection")
+local api = require("herdr.api")
 local M = {}
 
-local function set_keymaps()
-    local keys = config.options.keymaps
-    if not keys then
-        return
-    end
-    local defs = {
-        { keys.toggle, "<cmd>Herdr toggle<cr>", "Herdr tree" },
-        { keys.pick, "<cmd>Herdr pick<cr>", "Herdr pick space/agent" },
-        { keys.connect, "<cmd>Herdr connect<cr>", "Herdr connect" },
-        { keys.new_space, "<cmd>Herdr new-space<cr>", "Herdr new space" },
-        { keys.compose, "<cmd>Herdr compose<cr>", "Herdr compose agent input" },
-    }
-    for _, d in ipairs(defs) do
-        if d[1] then
-            vim.keymap.set("n", d[1], d[2], { desc = d[3], silent = true })
-        end
-    end
-    -- Label the shared prefix in which-key when both keys share one (e.g. <leader>a).
-    local a, b = keys.toggle, keys.pick
-    if not (a and b and #a == #b and #a > 1 and a:sub(1, -2) == b:sub(1, -2)) then
-        return
-    end
-    local function label()
-        local wk = package.loaded["which-key"]
-        if wk and wk.add then
-            wk.add({ { a:sub(1, -2), group = "herdr" } })
-            return true
-        end
-    end
-    -- Don't force-load which-key; label it now if loaded, else once lazy.nvim is done.
-    if not label() then
-        vim.api.nvim_create_autocmd("User", { pattern = "VeryLazy", once = true, callback = label })
-    end
+local function report(err)
+    vim.notify("Herdr: " .. err, vim.log.levels.ERROR)
 end
 
 function M.setup(opts)
     config.setup(opts)
-    set_keymaps()
-    require("herdr.notify").setup()
-    require("herdr.history").setup()
-    -- Nothing connects on its own, except a project's vim.g.herdr_connection
-    -- (set by a trusted .nvim.lua; Neovim runs those at startup with 'exrc').
+    local keys = config.options.keymaps
+    for action, cmd in pairs({
+        toggle = "toggle",
+        pick = "pick",
+        connect = "connect",
+        launch = "launch",
+        compose = "compose",
+    }) do
+        if keys and keys[action] then
+            vim.keymap.set(
+                "n",
+                keys[action],
+                "<cmd>Herdr " .. cmd .. "<cr>",
+                { desc = "Herdr " .. action, silent = true }
+            )
+        end
+    end
+    local group = vim.api.nvim_create_augroup("herdr_core", { clear = true })
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+        group = group,
+        callback = function()
+            require("herdr.core").close()
+        end,
+    })
     local function autoconnect()
-        require("herdr.connection").autoconnect()
+        if type(vim.g.herdr_connection) == "string" and vim.g.herdr_connection ~= "" then
+            M.connect(vim.g.herdr_connection)
+        end
     end
     if vim.v.vim_did_enter == 1 then
         vim.schedule(autoconnect)
     else
-        vim.api.nvim_create_autocmd("VimEnter", {
-            group = vim.api.nvim_create_augroup("herdr_autoconnect", { clear = true }),
-            once = true,
-            callback = autoconnect,
-        })
+        vim.api.nvim_create_autocmd("VimEnter", { group = group, once = true, callback = autoconnect })
     end
-    vim.api.nvim_create_autocmd("VimLeavePre", {
-        group = vim.api.nvim_create_augroup("herdr_transport", { clear = true }),
-        callback = function()
-            if package.loaded["herdr.terminal"] then
-                require("herdr.terminal").detach_all()
-            end
-            require("herdr.transport").shutdown()
-        end,
-    })
 end
 
---- Connect to a profile name, "host[:session]", or a connection table.
-function M.connect(target)
-    local connection = require("herdr.connection")
-    if target == nil or target == "" then
-        return connection.pick() -- like `:Herdr connect` with no argument
-    end
-    if type(target) == "table" then
-        return connection.switch(target)
-    end
-    connection.resolve(tostring(target), connection.switch)
-end
+M.connect = connection.connect
+M.init = connection.init
+M.reconnect = connection.reconnect
 
---- Toggle the herdr tree.
 function M.toggle()
     require("herdr.tree").toggle()
 end
-
 function M.open_tree()
     require("herdr.tree").open()
 end
-
-function M.refresh()
-    require("herdr.state").refresh()
+function M.paths(mode)
+    require("herdr.tree").paths(mode)
 end
-
---- Open a pane by id (e.g. "w1:p1"). A pane created moments ago may not be in
---- the snapshot yet: refresh once before giving up.
-function M.open(pane_id, opts)
-    local connection = require("herdr.connection")
-    if not connection.active then
-        return connection.with_connection(function()
-            M.open(pane_id, opts)
-        end)
-    end
-    local state = require("herdr.state")
-    state.when_snapshot(function()
-        if state.pane(pane_id) then
-            return require("herdr.terminal").open(pane_id, opts)
-        end
-        local off
-        off = state.on_change(function(snap)
-            if snap then
-                off()
-                vim.schedule(function()
-                    require("herdr.terminal").open(pane_id, opts) -- warns if still unknown
-                end)
-            end
-        end)
-        state.refresh()
-    end)
-end
-
---- Open every agent in the session, tiled in a new tab.
-function M.agents()
-    if not require("herdr.connection").active then
-        return require("herdr.connection").with_connection(M.agents)
-    end
-    local state = require("herdr.state")
-    local function go()
-        local panes = {}
-        for _, p in ipairs(state.snapshot.panes or {}) do
-            if p.agent then
-                panes[#panes + 1] = p
-            end
-        end
-        require("herdr.terminal").open_many(panes)
-    end
-    if state.snapshot then
-        return go()
-    end
-    local off
-    off = state.on_change(function(snap, err)
-        if snap then
-            off()
-            vim.schedule(go)
-        elseif err then
-            off()
-            vim.notify("herdr: " .. err, vim.log.levels.ERROR)
-        end
-    end)
-    state.start()
-end
-
---- Create a space (asking for a name unless given) and open its terminal.
-function M.new_space(name)
-    require("herdr.tree").add_space(name)
-end
-
---- Pick a space/agent (snacks.picker with live preview; vim.ui.select fallback).
 function M.pick(opts)
     require("herdr.picker").open(opts)
+end
+function M.refresh()
+    state.start()
+    state.refresh()
+end
+
+function M.open(address, opts)
+    return state.when_snapshot(function(snapshot, err)
+        if not snapshot then
+            return report(err)
+        end
+        if state.terminal(address) then
+            return require("herdr.terminal").open(address, opts)
+        end
+        -- An externally launched terminal may not have reached our inventory yet.
+        api.request("terminal.get", { terminal = address }, function(get_err, t)
+            if get_err or t.state ~= "live" then
+                return report(get_err or ("Terminal is not live: " .. address))
+            end
+            state.refresh()
+            require("herdr.terminal").open(t.address, opts)
+        end)
+    end)
+end
+
+function M.launch(line, opts)
+    local context = vim.bo.filetype == "herdr" and require("herdr.tree").context() or {}
+    opts = vim.tbl_extend("force", { machine = context.machine, cwd = context.cwd }, opts or {})
+    state.when_snapshot(function(snapshot, err)
+        if not snapshot then
+            return report(err)
+        end
+        local active = connection.active or {}
+        local machine = opts.machine or active.name or "local"
+        local cwd = opts.cwd
+        local function submit(command)
+            if not opts.shell and (not command or vim.trim(command) == "") then
+                return
+            end
+            api.request("terminal.run", {
+                on = machine ~= "local" and machine or nil,
+                cwd = cwd,
+                line = command,
+                no_parent = true,
+                no_notify = true,
+                wait = false,
+            }, function(run_err, t)
+                if run_err then
+                    return report(run_err)
+                end
+                state.refresh()
+                require("herdr.terminal").open(t.address)
+            end)
+        end
+        if not cwd then
+            if machine == "local" then
+                cwd = config.options.projects_dir or vim.fn.getcwd()
+            end
+            for _, p in ipairs(config.options.profiles) do
+                if p.name == machine then
+                    cwd = p.projects_dir or cwd
+                    break
+                end
+            end
+        end
+        if type(cwd) == "string" and (cwd == "~" or cwd:match("^~/")) then
+            if machine == "local" then
+                cwd = vim.fn.expand(cwd)
+            else
+                -- Core run expects a literal path, not a shell expansion.
+                -- Resolve the remote home without interpolating user input.
+                return api.request("machine.exec", { on = machine, line = 'printf %s "$HOME"' }, function(home_err, res)
+                    if home_err or res.code ~= 0 then
+                        return report(home_err or "Could not resolve remote home")
+                    end
+                    local home = vim.base64.decode(res.stdout)
+                    if home == "" then
+                        return report("Remote home is empty; configure an absolute projects_dir")
+                    end
+                    M.launch(line, vim.tbl_extend("force", opts, { machine = machine, cwd = home .. cwd:sub(2) }))
+                end)
+            end
+        end
+        if opts.shell or (line and line ~= "") then
+            return submit(line)
+        end
+        require("herdr.ui").input(
+            { prompt = "Launch on " .. machine .. " (" .. (cwd or "home") .. "): ", default = "pi" },
+            submit
+        )
+    end)
+end
+
+function M.stop(address)
+    address = address or vim.b.herdr_address
+    if not address then
+        return report("Specify a terminal address to stop")
+    end
+    vim.ui.select({ "Cancel", "Stop" }, { prompt = "Stop the process in " .. address .. "?" }, function(choice)
+        if choice ~= "Stop" then
+            return
+        end
+        api.request("terminal.kill", { terminal = address }, function(err)
+            if err then
+                report(err)
+            end
+            state.refresh()
+        end)
+    end)
+end
+
+function M.preview(address)
+    api.read(address, 0, function(err, text)
+        if err then
+            return report(err)
+        end
+        vim.cmd("botright new")
+        vim.bo.buftype, vim.bo.bufhidden, vim.bo.swapfile = "nofile", "wipe", false
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.split(text, "\n", { plain = true }))
+        vim.bo.modifiable = false
+        vim.keymap.set("n", "q", "<cmd>close<cr>", { buffer = true })
+    end)
 end
 
 return M

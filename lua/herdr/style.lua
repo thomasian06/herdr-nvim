@@ -17,8 +17,6 @@ local DEFAULTS = {
         root = "󰒋 ",
         space_closed = "󰉋 ",
         space_open = "󰝰 ",
-        group_closed = "󰓩 ", -- a herdr tab holding split panes
-        group_open = "󰓩 ",
         agent = "󰚩 ",
         shell = "󰆍 ", -- a plain terminal: no agent detected
         attached = "↗",
@@ -26,7 +24,6 @@ local DEFAULTS = {
     hl = {
         indent = "LineNr",
         space = "Directory",
-        group = "Directory",
     },
 }
 
@@ -73,7 +70,6 @@ local function from_snacks()
     end
     s.hl.indent = "SnacksPickerTree"
     s.hl.space = "SnacksPickerDirectory"
-    s.hl.group = "SnacksPickerDirectory"
     return s
 end
 
@@ -101,7 +97,6 @@ local function from_neotree()
     s.position = (win.position == "left" or win.position == "right") and win.position or nil
     s.hl.indent = "NeoTreeIndentMarker"
     s.hl.space = "NeoTreeDirectoryName"
-    s.hl.group = "NeoTreeDirectoryName"
     return s
 end
 

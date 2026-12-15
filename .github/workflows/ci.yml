@@ -34,7 +34,7 @@ jobs:
       - run: make typecheck
 
   test:
-    # The latest Neovim and Herdr releases, pinned in tests/versions.json.
+    # Test against pinned Neovim and Herdr Core releases.
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -56,9 +56,8 @@ jobs:
         run: |
           nvim -l tests/deps.lua install
           NVIM_BIN=$(nvim -l tests/deps.lua install-nvim)
-          HERDR_BIN=$(nvim -l tests/deps.lua install-herdr)
-          echo "Neovim: $("$NVIM_BIN" --version | head -1), Herdr: $("$HERDR_BIN" --version)"
-          HERDR_BIN="$HERDR_BIN" "$NVIM_BIN" --headless --noplugin -u tests/init.lua -c "luafile tests/run.lua"
+          HC_BIN=$(nvim -l tests/deps.lua install-core)
+          HC_BIN="$HC_BIN" "$NVIM_BIN" --headless --noplugin -u tests/init.lua -c "luafile tests/run.lua"
 
   matrix:
     # The required check for the tests: passes only when every test job
