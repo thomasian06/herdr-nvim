@@ -107,7 +107,10 @@ T["tree nests subfolders under their project even without a terminal at the proj
     local project = base .. "/sample-project"
     local cwd = project .. "/src/tools"
     vim.fn.mkdir(cwd, "p")
-    child.lua([[require('herdr').setup({ projects_dir = ... })]], { base })
+    child.lua(
+        [[local bin, root = ...; require('herdr').setup({ hc_bin = bin, projects_dir = root })]],
+        { server.bin, base }
+    )
     server.cli("run", "--json", "--bg", "--cwd", cwd, "--name", "nested-terminal", "--", "sleep", "60")
     child.cmd("Herdr tree")
     wait_screen("nested-terminal")
@@ -352,6 +355,7 @@ end
 
 T["hybrid picker toggles files and processes and filters files by live terminal directory"] = function()
     local base = vim.uv.fs_realpath(vim.env.XDG_DATA_HOME)
+    base = base .. "/picker-files"
     local live, other = base .. "/live", base .. "/live-other"
     vim.fn.mkdir(live, "p")
     vim.fn.mkdir(other, "p")
@@ -377,7 +381,7 @@ T["hybrid picker toggles files and processes and filters files by live terminal 
         _G.files = function()
             local matches = {}
             for _, i in ipairs(_G.p.finder.items) do
-                if i.file then matches[#matches+1] = i.file end
+                if i.file then matches[#matches+1] = vim.fs.normalize(i.file) end
             end
             table.sort(matches)
             return table.concat(matches, '|')

@@ -192,7 +192,9 @@ function M.open_editor(sidebar)
     vim.cmd(position == "right" and "aboveleft vsplit" or "belowright vsplit")
     local editor = vim.api.nvim_get_current_win()
     vim.wo[editor].winfixwidth = false
-    vim.api.nvim_win_set_width(sidebar, width)
+    vim.api.nvim_win_call(sidebar, function()
+        vim.cmd("vertical resize " .. width)
+    end)
     return editor
 end
 
