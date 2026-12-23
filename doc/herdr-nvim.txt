@@ -27,26 +27,43 @@ COMMANDS                                                        *:Herdr*
 :Herdr [toggle]              Toggle the machine/project tree (<leader>aa).
 :Herdr tree                  Open the tree; use ? for buffer-local keys.
 :Herdr pick                  Pick a terminal (<leader>ap), with Snacks preview.
+:Herdr explore [directory]   Search local files and Core terminals together.
 :Herdr init [profile]        Register the configured SSH alias with Core.
 :Herdr connect [profile]     Select the default launch machine (<leader>ac).
 :Herdr launch [command]      Launch a program in Core (<leader>an).
 :Herdr attach {address}      Open an existing terminal, e.g. work/t7.
+:Herdr detach [address]      Close the attachment without stopping Core.
 :Herdr preview {address}     Read the screen without attaching.
 :Herdr compose [address]     Compose and send a draft (<leader>ai).
 :Herdr refresh               Refresh the inventory.
+:Herdr rename [address] [display name]
+                             Rename a terminal's display label (tree: r).
+:Herdr rename-machine <machine> [new-name]
+                             Rename a registered machine (tree: r). Old
+                             machine-prefixed addresses stop working.
 :Herdr paths [short|full]    Toggle or set directory labels in the tree (p).
 :Herdr reconnect             Reconnect and reattach visible terminals.
 :Herdr stop [address]        Confirm before stopping a Core process.
 
-The tree groups terminals by machine and launch working directory, with no
-separate spaces. The tree defaults to short names, keeping full paths for
+The tree groups terminals by machine and current working directory, with no
+separate spaces. It uses the launch directory if Core has no current one. The tree defaults to short names, keeping full paths for
 same-name directories on a machine. Set tree.path_style = 'full' to start
 with full paths. In the tree, a opens a shell and A prompts for a program.
 Select the local row to launch on the laptop even when work is the default.
 Use s or t on a terminal to attach in a split or tab.
+
+In the explore picker, Ctrl-g cycles files/processes/both. Ctrl-l filters
+files to directories with live local Core terminals. Remote processes are
+selectable, but filesystem results only come from the editor's machine.
+Both pickers show terminals needing attention first, then working, idle,
+and terminals without a reported status.
 Deleting a terminal buffer with `:bdelete!` or exiting Neovim only detaches.
-Use Esc for Normal mode, gx or double-click for links, and scroll up or search
-for Core history. Press i in history to return to the attached terminal.
+If an attached Core terminal exits, its buffer closes. Quitting a child
+program started from an interactive shell returns to that shell instead.
+
+Use Esc for Normal mode, gx or double-click for links, and scroll or search
+in Neovim's native terminal scrollback with colors intact. Press i to type
+in the terminal again. Set history.limit to configure scrollback length.
 
 To migrate a saved Pi conversation, finish the old turn and exit that Pi
 before resuming the same session under Core. Never open the same writable

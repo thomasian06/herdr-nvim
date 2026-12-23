@@ -34,8 +34,7 @@ local function target_window(how)
                 end
             end
             if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "herdr" then
-                vim.cmd("rightbelow vsplit")
-                win = vim.api.nvim_get_current_win()
+                win = require("herdr.tree").open_editor(win)
                 how = "current"
             end
         end
@@ -72,10 +71,6 @@ function M.navigate(dir)
         return smart[n.smart]()
     end
     vim.cmd("wincmd " .. n.wincmd)
-end
-
-local function wheel_lines()
-    return tonumber((vim.o.mousescroll or ""):match("ver:(%d+)")) or 3
 end
 
 local function trim_url_punctuation(url)
@@ -136,18 +131,8 @@ function M.open_link()
     end
 end
 
---- Actions available to `terminal.keys` (and `compose` to history.keys).
+--- Actions available to `terminal.keys`.
 function M.actions()
-    local history = function(keys)
-        return function()
-            require("herdr.history").open(vim.v.count > 0 and (vim.v.count .. keys) or keys)
-        end
-    end
-    local function search(key)
-        return function()
-            require("herdr.history").open(key)
-        end
-    end
     local function nav(dir)
         return {
             mode = "t",
@@ -169,23 +154,14 @@ function M.actions()
         nav_down = nav("down"),
         nav_up = nav("up"),
         nav_right = nav("right"),
-        history_wheel = {
-            -- Normal mode only: in terminal mode Neovim gives the wheel to apps
-            -- that use the mouse (vim, htop, full-screen agents) and otherwise
-            -- leaves terminal mode and scrolls, which lands here.
-            mode = "n",
-            desc = "Herdr history (scroll up)",
-            fn = function()
-                require("herdr.history").open(wheel_lines() .. "<C-y>")
-            end,
-        },
-        history_half_page = { desc = "Herdr history (half page up)", fn = history("<C-u>") },
-        history_page = { desc = "Herdr history (page up)", fn = history("<C-b>") },
-        history_line = { desc = "Herdr history (line up)", fn = history("<C-y>") },
-        history_up = { desc = "Herdr history (up)", fn = history("k") },
-        history_top = { desc = "Herdr history (top)", fn = history("gg") },
-        history_search = { desc = "Search herdr history", fn = search("/") },
-        history_search_back = { desc = "Search herdr history backwards", fn = search("?") },
+        history_wheel = { desc = "Scroll up", fn = "<ScrollWheelUp>" },
+        history_half_page = { desc = "Scroll half a page up", fn = "<C-u>" },
+        history_page = { desc = "Scroll a page up", fn = "<C-b>" },
+        history_line = { desc = "Scroll one line up", fn = "<C-y>" },
+        history_up = { desc = "Move up", fn = "k" },
+        history_top = { desc = "Go to scrollback start", fn = "gg" },
+        history_search = { desc = "Search terminal", fn = "/" },
+        history_search_back = { desc = "Search terminal backwards", fn = "?" },
         compose = {
             desc = "Compose agent input",
             fn = function()
@@ -200,15 +176,7 @@ function M.actions()
 end
 
 local function setup_keys(buf)
-    local actions = M.actions()
-    if not config.options.history.enabled then
-        for name in pairs(actions) do
-            if name:match("^history_") then
-                actions[name].fn = function() end -- history off: keys do nothing
-            end
-        end
-    end
-    require("herdr.keys").apply(buf, config.options.terminal.keys, actions)
+    require("herdr.keys").apply(buf, config.options.terminal.keys, M.actions())
 end
 
 function M.attached()
@@ -237,7 +205,6 @@ function M.winbar()
         .. " %*"
         .. esc(t and state.label(t) or address or "Herdr")
         .. (word and ("  " .. esc(word)) or "")
-        .. (vim.b[buf].herdr_history and "  [history: i returns]" or "")
         .. (t and ("%=%#HerdrMuted#" .. esc(state.machine(address) .. " / " .. state.project(t)) .. " %*") or "")
 end
 
@@ -266,15 +233,19 @@ function M.decorate(win)
     end
 end
 
---- Keep a herdr terminal or history window inside its buffer: Vim lets <C-e>
---- and the mouse wheel scroll the last line up to the top, leaving blank rows.
+-- Leave a little breathing room, without letting the last line reach the top.
+local overscroll_rows = 8
+
+--- Limit blank space below a Herdr terminal's final line.
 function M.clamp_scroll(win)
     local buf = vim.api.nvim_win_get_buf(win)
-    if not (vim.b[buf].herdr_address or vim.b[buf].herdr_history) then
+    if not vim.b[buf].herdr_address then
         return
     end
     local info = vim.fn.getwininfo(win)[1] -- height: text rows, without the winbar
-    local last_top = math.max(1, vim.api.nvim_buf_line_count(buf) - info.height + 1)
+    local last_line = vim.api.nvim_buf_line_count(buf)
+    local padding = math.min(overscroll_rows, info.height - 1)
+    local last_top = math.max(1, last_line - info.height + 1 + padding)
     if info.topline > last_top then
         vim.api.nvim_win_call(win, function()
             vim.fn.winrestview({ topline = last_top })
@@ -284,6 +255,24 @@ end
 
 local function fire(pattern, buf, address)
     vim.api.nvim_exec_autocmds("User", { pattern = pattern, data = { buf = buf, address = address } })
+end
+
+local function close_attach(address, buf)
+    if M.buffers[address] ~= buf or not vim.api.nvim_buf_is_valid(buf) then
+        return
+    end
+    if vim.api.nvim_get_current_buf() == buf then
+        vim.cmd.stopinsert()
+    end
+    vim.api.nvim_buf_delete(buf, { force = true })
+end
+
+function M.detach(address)
+    local buf = address and M.buffers[address]
+    if not buf then
+        return vim.notify("Herdr: no attached buffer to detach", vim.log.levels.WARN)
+    end
+    close_attach(address, buf)
 end
 
 local function start(win, address, old)
@@ -296,15 +285,35 @@ local function start(win, address, old)
         vim.api.nvim_buf_delete(old, { force = true })
     end
     vim.api.nvim_win_set_buf(win, buf)
+    local history = config.options.history
+    local limit = math.min(100000, math.max(0, history.limit))
     local job = vim.api.nvim_win_call(win, function()
-        return vim.fn.jobstart(core.command("attach", "--", address), {
-            term = true,
-            on_exit = function()
-                vim.schedule(function()
-                    fire("HerdrDetach", buf, address)
-                end)
-            end,
-        })
+        vim.bo[buf].scrollback = math.max(1, limit)
+        return vim.fn.jobstart(
+            core.command("attach", "--history", tostring(history.enabled and limit or 0), "--", address),
+            {
+                term = true,
+                on_exit = function(_, code)
+                    vim.schedule(function()
+                        fire("HerdrDetach", buf, address)
+                        if M.buffers[address] ~= buf then
+                            return
+                        end
+                        if code == 0 then
+                            return close_attach(address, buf)
+                        end
+                        -- A nonzero exit can be the program's exit code or a lost
+                        -- connection. Keep failed attaches available for reconnect
+                        -- unless Core confirms that their program has finished.
+                        require("herdr.api").request("terminal.get", { terminal = address }, function(err, t)
+                            if not err and t.state == "finished" then
+                                close_attach(address, buf)
+                            end
+                        end)
+                    end)
+                end,
+            }
+        )
     end)
     if job <= 0 then
         vim.api.nvim_buf_delete(buf, { force = true })
@@ -332,6 +341,19 @@ local function start(win, address, old)
     return buf
 end
 
+local nvim_focused = true
+
+local function mark_visible_seen()
+    if not nvim_focused then
+        return
+    end
+    local buf = vim.api.nvim_get_current_buf()
+    local address = vim.b[buf].herdr_address
+    if address and M.buffers[address] == buf and is_live(buf) then
+        state.mark_seen(address)
+    end
+end
+
 function M.open(address, opts)
     opts = opts or {}
     local win = target_window(opts.how or "current")
@@ -343,6 +365,7 @@ function M.open(address, opts)
     end
     M.last_terminal[vim.api.nvim_get_current_tabpage()] = address
     M.decorate(win)
+    vim.schedule(mark_visible_seen)
     if opts.enter ~= false and config.options.terminal.auto_insert then
         vim.cmd("startinsert")
     end
@@ -415,7 +438,25 @@ function M.reattach_visible()
     resume()
 end
 
+state.on_change(function()
+    -- A turn can finish while its terminal is already focused.
+    vim.schedule(mark_visible_seen)
+end)
+
 local group = vim.api.nvim_create_augroup("herdr_terminal", { clear = true })
+vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter", "FocusGained", "FocusLost" }, {
+    group = group,
+    callback = function(ev)
+        if ev.event == "FocusLost" then
+            nvim_focused = false
+            return
+        end
+        if ev.event == "FocusGained" then
+            nvim_focused = true
+        end
+        vim.schedule(mark_visible_seen)
+    end,
+})
 vim.api.nvim_create_autocmd({ "BufWinEnter", "WinEnter" }, {
     group = group,
     callback = function()
@@ -436,9 +477,14 @@ vim.api.nvim_create_autocmd({ "BufWinEnter", "WinEnter" }, {
 vim.api.nvim_create_autocmd("WinScrolled", {
     group = group,
     callback = function()
-        local win = vim.api.nvim_get_current_win()
-        if vim.api.nvim_get_mode().mode == "n" then
-            M.clamp_scroll(win)
+        local current = vim.api.nvim_get_current_win()
+        local typing = vim.api.nvim_get_mode().mode == "t"
+        -- WinScrolled can include windows under the mouse that aren't focused.
+        for id in pairs(vim.v.event) do
+            local win = tonumber(id)
+            if win and (win ~= current or not typing) and vim.api.nvim_win_is_valid(win) then
+                M.clamp_scroll(win)
+            end
         end
     end,
 })

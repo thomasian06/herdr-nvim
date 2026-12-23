@@ -12,10 +12,14 @@ local commands = {
     pick = "pick",
     refresh = "refresh",
     paths = "paths",
+    explore = "explore",
     launch = "launch",
     attach = "open",
     open = "open",
     stop = "stop",
+    detach = "detach",
+    rename = "rename",
+    ["rename-machine"] = "rename_machine",
     preview = "preview",
 }
 
@@ -63,7 +67,17 @@ end, {
             out[#out + 1] = "local"
         elseif sub == "paths" then
             out = { "short", "full" }
-        elseif vim.tbl_contains({ "open", "attach", "preview", "stop", "compose" }, sub) then
+        elseif sub == "rename-machine" and not line:match("^%s*Herdr%s+rename%-machine%s+%S+%s") then
+            local snap = require("herdr.state").snapshot
+            for _, machine in ipairs(snap and snap.machines or {}) do
+                if machine.name ~= "local" then
+                    out[#out + 1] = machine.name
+                end
+            end
+        elseif
+            vim.tbl_contains({ "open", "attach", "preview", "stop", "detach", "compose", "rename" }, sub)
+            and not line:match("^%s*Herdr%s+rename%s+%S+%s")
+        then
             local snap = require("herdr.state").snapshot
             for _, t in ipairs(snap and snap.terminals or {}) do
                 out[#out + 1] = t.address

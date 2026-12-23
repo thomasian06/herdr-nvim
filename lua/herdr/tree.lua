@@ -17,8 +17,48 @@ local function paths()
     return path_style or require("herdr.config").options.tree.path_style
 end
 
-local function short_path(path)
-    return path:gsub("[/\\]+$", ""):match("[^/\\]+$") or path
+local function trim_path(path)
+    return path and path:gsub("(.)/+$", "%1") or nil
+end
+
+local function parent(path)
+    if not path or path == "" or path == "/" then
+        return nil
+    end
+    local dir = path:match("^(.+)/[^/]+$")
+    return dir or (path:sub(1, 1) == "/" and "/" or nil)
+end
+
+local function directory(host, cwd)
+    local path = cwd or ""
+    local entry = host.projects[path]
+    if not entry then
+        entry = {
+            key = "project:" .. host.machine .. "/" .. path,
+            name = state.text(cwd) or "(no directory)",
+            machine = host.machine,
+            kind = "project",
+            cwd = cwd,
+            children = {},
+        }
+        host.projects[path] = entry
+    end
+    return entry
+end
+
+local function directory_roots()
+    local config = require("herdr.config").options
+    local roots = { ["local"] = vim.fn.expand(config.projects_dir or vim.fn.getcwd()) }
+    for _, profile in ipairs(config.profiles) do
+        -- A remote path must not be expanded against the editor's home.
+        if profile.name and type(profile.projects_dir) == "string" and profile.projects_dir:sub(1, 1) == "/" then
+            roots[profile.name] = profile.projects_dir
+        end
+    end
+    for name, path in pairs(roots) do
+        roots[name] = trim_path(path)
+    end
+    return roots
 end
 
 local function build()
@@ -48,19 +88,12 @@ local function build()
     end
     for _, t in ipairs(snapshot.terminals or {}) do
         local host = machine(state.machine(t.address))
-        local project = t.cwd or ""
-        local group = host.projects[project]
-        if not group then
-            group = {
-                key = "project:" .. host.machine .. "/" .. project,
-                name = state.project(t),
-                machine = host.machine,
-                kind = "project",
-                cwd = t.cwd,
-                children = {},
-            }
-            host.projects[project] = group
-            host.children[#host.children + 1] = group
+        local cwd = trim_path(state.cwd(t))
+        local group = directory(host, cwd)
+        local launch_dir = type(t.cwd) == "string" and t.cwd ~= "" and trim_path(t.cwd) or nil
+        local prefix = launch_dir == "/" and "/" or (launch_dir and launch_dir .. "/")
+        if cwd and prefix and cwd ~= launch_dir and vim.startswith(cwd, prefix) then
+            directory(host, launch_dir)
         end
         group.children[#group.children + 1] = {
             key = "terminal:" .. t.address,
@@ -68,7 +101,7 @@ local function build()
             name = state.label(t),
             kind = "terminal",
             machine = host.machine,
-            cwd = t.cwd,
+            cwd = cwd,
             terminal = t,
             detail = state.agent(t),
         }
@@ -76,34 +109,53 @@ local function build()
     table.sort(root.children, function(a, b)
         return a.name < b.name
     end)
-    for _, host in ipairs(root.children) do
-        if paths() == "short" then
-            local counts = {}
-            for _, group in ipairs(host.children) do
-                local leaf = short_path(group.name)
+    local short = paths() == "short"
+    local function sort_children(node)
+        local counts = {}
+        for _, child in ipairs(node.children) do
+            if child.kind == "project" then
+                local leaf = state.directory_leaf(child.name)
                 counts[leaf] = (counts[leaf] or 0) + 1
             end
-            for _, group in ipairs(host.children) do
-                local leaf = short_path(group.name)
-                if counts[leaf] == 1 then
-                    group.name = leaf
+        end
+        for _, child in ipairs(node.children) do
+            if child.kind == "project" then
+                local leaf = state.directory_leaf(child.name)
+                if short and counts[leaf] == 1 then
+                    child.name = leaf
                 end
+                sort_children(child)
             end
         end
-        table.sort(host.children, function(a, b)
-            if a.name == b.name then
-                return a.key < b.key
+        table.sort(node.children, function(a, b)
+            if a.kind ~= b.kind then
+                return a.kind == "project"
             end
-            return a.name < b.name
+            return a.name == b.name and a.key < b.key or a.name < b.name
         end)
-        for _, group in ipairs(host.children) do
-            table.sort(group.children, function(a, b)
-                if a.name == b.name then
-                    return a.id < b.id
+    end
+    local roots = directory_roots()
+    for _, host in ipairs(root.children) do
+        -- Fill intermediate directories only below a known root or a directory
+        -- already represented by a terminal. Don't invent the rest of the filesystem.
+        for _, path in ipairs(vim.tbl_keys(host.projects)) do
+            local missing = {}
+            local ancestor = parent(path)
+            while ancestor and ancestor ~= roots[host.machine] and not host.projects[ancestor] do
+                missing[#missing + 1] = ancestor
+                ancestor = parent(ancestor)
+            end
+            if ancestor then
+                for _, dir in ipairs(missing) do
+                    directory(host, dir)
                 end
-                return a.name < b.name
-            end)
+            end
         end
+        for path, entry in pairs(host.projects) do
+            local container = host.projects[parent(path)] or host
+            container.children[#container.children + 1] = entry
+        end
+        sort_children(host)
     end
     return root
 end
@@ -117,6 +169,31 @@ local function win()
             return w
         end
     end
+end
+
+-- A sole tiled window has to fill the screen. Save the tree's width while
+-- it shares the tab, so opening an editor again doesn't split it in half.
+local function remember_width()
+    local w = win()
+    if not w then
+        return
+    end
+    for _, other in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+        if other ~= w and vim.api.nvim_win_get_config(other).relative == "" then
+            vim.w[w].herdr_width = vim.api.nvim_win_get_width(w)
+            return
+        end
+    end
+end
+
+function M.open_editor(sidebar)
+    local width = vim.w[sidebar].herdr_width or style_mod.get().width
+    local position = vim.w[sidebar].herdr_position or style_mod.get().position
+    vim.cmd(position == "right" and "aboveleft vsplit" or "belowright vsplit")
+    local editor = vim.api.nvim_get_current_win()
+    vim.wo[editor].winfixwidth = false
+    vim.api.nvim_win_set_width(sidebar, width)
+    return editor
 end
 
 local function current_node()
@@ -299,6 +376,18 @@ end
 
 local ACTIONS = {
     { "open", "Open terminal / toggle group", open },
+    {
+        "rename",
+        "Rename terminal or machine",
+        function()
+            local n = current_node()
+            if n and n.id then
+                require("herdr").rename(n.id)
+            elseif n and n.kind == "machine" and n.machine ~= "local" then
+                require("herdr").rename_machine(n.machine)
+            end
+        end,
+    },
     {
         "paths",
         "Toggle short and full directory paths",
@@ -491,6 +580,8 @@ function M.open()
         wo.number, wo.relativenumber, wo.signcolumn = false, false, "no"
         wo.foldcolumn, wo.spell, wo.list, wo.wrap = "0", false, false, false
         wo.winfixwidth, wo.cursorline = true, true
+        vim.w[w].herdr_width = vim.api.nvim_win_get_width(w)
+        vim.w[w].herdr_position = style.position
         wo.cursorlineopt = "line"
         wo.cursorcolumn = false
         local highlights = vim.split(wo.winhighlight, ",", { trimempty = true })
@@ -531,6 +622,7 @@ end)
 
 local group = vim.api.nvim_create_augroup("herdr_tree", { clear = true })
 vim.api.nvim_create_autocmd("ColorScheme", { group = group, callback = style_mod.define_highlights })
+vim.api.nvim_create_autocmd({ "WinResized", "WinClosed" }, { group = group, callback = remember_width })
 vim.api.nvim_create_autocmd({ "WinEnter", "WinLeave", "BufEnter", "BufLeave", "FocusGained", "FocusLost" }, {
     group = group,
     callback = function(ev)

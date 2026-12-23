@@ -2,7 +2,7 @@
 -- the tree looks like it belongs in their setup.
 --
 -- Resolution order: explicit `tree` options > snacks.nvim explorer >
--- neo-tree > built-in defaults (which match snacks' explorer).
+-- neo-tree > built-in defaults. Width defaults to 30 columns independently.
 
 local config = require("herdr.config")
 
@@ -11,7 +11,7 @@ local M = {}
 local DEFAULTS = {
     source = "default",
     position = "left",
-    width = 40,
+    width = 30,
     indent = { vertical = "│ ", middle = "├╴", last = "└╴", blank = "  " },
     icons = {
         root = "󰒋 ",
@@ -65,7 +65,6 @@ local function from_snacks()
     end
     local l = type(layout) == "table" and layout.layout or nil
     if l then
-        s.width = type(l.width) == "number" and l.width >= 1 and l.width or nil
         s.position = (l.position == "left" or l.position == "right") and l.position or nil
     end
     s.hl.indent = "SnacksPickerTree"
@@ -93,7 +92,6 @@ local function from_neotree()
     end
     s.icons.space_closed = pad(icon.folder_closed)
     s.icons.space_open = pad(icon.folder_open)
-    s.width = type(win.width) == "number" and win.width or nil
     s.position = (win.position == "left" or win.position == "right") and win.position or nil
     s.hl.indent = "NeoTreeIndentMarker"
     s.hl.space = "NeoTreeDirectoryName"

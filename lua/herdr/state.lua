@@ -1,17 +1,22 @@
 local core = require("herdr.core")
 local M = {}
 local listeners, waiters = {}, {}
+local seen = {}
 local started, busy, dirty = false, false, false
 local generation = 0
 
+local function changed()
+    for cb in pairs(listeners) do
+        cb(M.snapshot, M.error)
+    end
+    vim.cmd("redrawstatus")
+end
+
 local function publish(snapshot, err)
-    local changed = not vim.deep_equal(snapshot, M.snapshot) or err ~= M.error
+    local dirty_snapshot = not vim.deep_equal(snapshot, M.snapshot) or err ~= M.error
     M.snapshot, M.error = snapshot, err
-    if changed then
-        for cb in pairs(listeners) do
-            cb(snapshot, err)
-        end
-        vim.cmd("redrawstatus")
+    if dirty_snapshot then
+        changed()
     end
     local ready = waiters
     waiters = {}
@@ -58,10 +63,14 @@ function M.start()
     local current = generation
     local queued = false
     local function event(ev)
-        -- Size, focus and foreground updates can be very frequent; they don't
-        -- change the tree (projects intentionally use the launch directory).
-        if queued or ev.type == "size" or ev.type == "foreground" or ev.type == "focus" then
+        if queued or ev.type == "size" or ev.type == "focus" then
             return
+        end
+        if ev.type == "foreground" then
+            local t = M.terminal(ev.terminal)
+            if t and type(ev.data) == "table" and ev.data.cwd == M.cwd(t) then
+                return -- a new foreground process in the same directory
+            end
         end
         queued = true
         vim.defer_fn(function()
@@ -125,12 +134,27 @@ function M.text(value)
     return type(value) == "string" and value:gsub("%c", " ") or nil
 end
 
+M.display_name_label = "display_name"
+
 function M.label(t)
-    return M.text(t.name) or (M.text(t.title) ~= "" and M.text(t.title)) or t.address
+    local display = type(t.labels) == "table" and M.text(t.labels[M.display_name_label])
+    return (display ~= "" and display) or M.text(t.name) or (M.text(t.title) ~= "" and M.text(t.title)) or t.address
+end
+
+function M.cwd(t)
+    local cwd = type(t.foreground) == "table" and t.foreground.cwd or nil
+    if type(cwd) == "string" and cwd ~= "" then
+        return cwd
+    end
+    return type(t.cwd) == "string" and t.cwd ~= "" and t.cwd or nil
 end
 
 function M.project(t)
-    return M.text(t.cwd) or "(no directory)"
+    return M.text(M.cwd(t)) or "(no directory)"
+end
+
+function M.directory_leaf(path)
+    return path:gsub("[/\\]+$", ""):match("[^/\\]+$") or path
 end
 
 function M.agent(t)
@@ -145,9 +169,42 @@ local status = {
     error = { icon = "●", hl = "HerdrError" },
     unknown = { icon = "·", hl = "HerdrUnknown" },
 }
+local function was_seen(t)
+    local ack = t.address and seen[t.address]
+    return ack and ack.created_ms == t.created_ms and ack.turn == t.turn and ack.status_ms == t.status_ms
+end
+
+function M.mark_seen(address)
+    local t = M.terminal(address)
+    if t and type(t.status) == "table" and t.status.state == "done" and not was_seen(t) then
+        seen[address] = { created_ms = t.created_ms, turn = t.turn, status_ms = t.status_ms }
+        changed()
+    end
+end
+
 function M.status(t)
     local word = type(t.status) == "table" and M.text(t.status.state) or nil
+    if word == "done" and was_seen(t) then
+        word = "idle"
+    end
     return status[word] or status.unknown, word
+end
+
+-- A live terminal waiting for input takes precedence over a reported error.
+function M.attention(snapshot)
+    snapshot = snapshot or M.snapshot
+    local first, count, rank = nil, 0, math.huge
+    for _, t in ipairs(snapshot and snapshot.terminals or {}) do
+        local word = type(t.status) == "table" and t.status.state
+        local next_rank = word == "blocked" and 1 or word == "error" and 2 or nil
+        if t.state == "live" and next_rank then
+            count = count + 1
+            if next_rank < rank then
+                first, rank = t, next_rank
+            end
+        end
+    end
+    return first, count
 end
 
 return M

@@ -52,4 +52,38 @@ T["Core terminals group by directory, not label, and preserve native status"] = 
     eq(state.project(t), "/dev/foo")
 end
 
+T["live directory filtering uses only local live terminals and full path boundaries"] = function()
+    local explore = require("herdr.explore")
+    local roots = explore.live_roots({
+        terminals = {
+            { address = "t1", state = "live", cwd = "/test/old", foreground = { cwd = "/test/current" } },
+            { address = "work/t2", state = "live", cwd = "/test/remote" },
+            { address = "t3", state = "finished", cwd = "/test/finished" },
+        },
+    })
+    eq(roots, { "/test/current" })
+    eq(explore.in_live_directory("/test/current/nested/file.lua", roots), true)
+    for _, dir in ipairs({ "current-sibling", "remote", "finished", "old" }) do
+        eq(explore.in_live_directory("/test/" .. dir .. "/file.lua", roots), false)
+    end
+end
+
+T["attention counts only live blocked or error terminals and prioritizes blocked"] = function()
+    local state = require("herdr.state")
+    local terminals = {
+        { address = "t1", state = "live", status = { state = "error" } },
+        { address = "work/t2", state = "live", status = { state = "blocked" } },
+        { address = "t3", state = "finished", status = { state = "blocked" } },
+        { address = "t4", state = "live", status = { state = "done" } },
+        { address = "t5", state = "live", status = { state = "working" } },
+        { address = "t6", state = "live", status = vim.NIL },
+    }
+    local first, count = state.attention({ terminals = terminals })
+    eq(first.address, "work/t2")
+    eq(count, 2)
+    first, count = state.attention({ terminals = { terminals[3], terminals[4], terminals[5], terminals[6] } })
+    eq(first, nil)
+    eq(count, 0)
+end
+
 return T

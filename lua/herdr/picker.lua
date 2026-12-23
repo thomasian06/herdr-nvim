@@ -2,22 +2,34 @@ local state = require("herdr.state")
 local api = require("herdr.api")
 local M = {}
 
+-- Attention first, then active work, then idle agents and unreported shells.
+local priority = { blocked = 1, error = 2, done = 3, working = 4, idle = 5 }
+
 function M.items()
     local items = {}
-    for _, t in ipairs(state.snapshot and state.snapshot.terminals or {}) do
+    for i, t in ipairs(state.snapshot and state.snapshot.terminals or {}) do
         local name, project, machine = state.label(t), state.project(t), state.machine(t.address)
+        local _, word = state.status(t)
         items[#items + 1] = {
-            text = table.concat({ name, machine, project, t.address, state.agent(t) or "" }, " "),
+            text = table.concat({ name, machine, project, t.address, state.agent(t) or "", word or "" }, " "),
+            status_order = priority[word] or 6,
+            inventory_order = i,
             terminal = t,
             name = name,
             project = project,
             machine = machine,
         }
     end
+    table.sort(items, function(a, b)
+        if a.status_order == b.status_order then
+            return a.inventory_order < b.inventory_order
+        end
+        return a.status_order < b.status_order
+    end)
     return items
 end
 
-local function format(item)
+function M.format(item)
     local st, word = state.status(item.terminal)
     return {
         { st.icon .. " ", st.hl },
@@ -27,8 +39,20 @@ local function format(item)
     }
 end
 
+function M.preview(ctx)
+    ctx.preview:reset()
+    ctx.preview:minimal()
+    ctx.preview:set_title(ctx.item.name)
+    ctx.preview:set_lines({ "Loading screen…" })
+    api.read(ctx.item.terminal.address, 0, function(err, text)
+        if ctx.picker.closed or ctx.preview.item ~= ctx.item or not vim.api.nvim_buf_is_valid(ctx.buf) then
+            return
+        end
+        ctx.preview:set_lines(vim.split(err or text or "", "\n", { plain = true }))
+    end)
+end
+
 local function open_snacks(opts)
-    local generation = 0
     local function attach(picker, item, how)
         if not item then
             return
@@ -57,8 +81,10 @@ local function open_snacks(opts)
         source = "herdr",
         title = "Herdr Core",
         show_empty = true,
+        matcher = { sort_empty = false },
+        sort = { fields = { "score:desc", "idx" } },
         finder = M.items,
-        format = format,
+        format = M.format,
         confirm = function(p, item)
             local selected = p:selected()
             if #selected > 1 then
@@ -74,27 +100,16 @@ local function open_snacks(opts)
         end,
         actions = actions,
         win = { input = { keys = keys } },
-        preview = function(ctx)
-            generation = generation + 1
-            local current = generation
-            ctx.preview:reset()
-            ctx.preview:minimal()
-            ctx.preview:set_title(ctx.item.name)
-            ctx.preview:set_lines({ "Loading screen…" })
-            api.read(ctx.item.terminal.address, 0, function(err, text)
-                if current ~= generation or not vim.api.nvim_buf_is_valid(ctx.buf) then
-                    return
-                end
-                ctx.preview:set_lines(vim.split(err or text or "", "\n", { plain = true }))
-            end)
-        end,
+        preview = M.preview,
         on_close = function()
-            generation = generation + 1
             if off then
                 off()
             end
         end,
     })
+    if not picker then
+        return
+    end -- Snacks closes the existing picker on a second invocation.
     off = state.on_change(function()
         vim.schedule(function()
             if not picker.closed then

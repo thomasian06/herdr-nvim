@@ -2,6 +2,7 @@ local M = {}
 
 M.defaults = {
     hc_bin = "hc",
+    watch_on_startup = false, -- keep terminal status current before opening the UI
     profiles = {}, -- { name = "work", remote = "work.dev", projects_dir = "/home/coder/projects" }
     projects_dir = nil, -- default launch directory for the local machine
     keymaps = {
@@ -18,6 +19,7 @@ M.defaults = {
             ["<CR>"] = "open",
             ["o"] = "open",
             ["p"] = "paths",
+            ["r"] = "rename",
             ["O"] = "open_all",
             ["<2-LeftMouse>"] = "open",
             ["l"] = "expand",
@@ -59,7 +61,7 @@ M.defaults = {
         --                              vim-tmux-navigator / smart-splits.nvim)
         --   history_wheel (n), history_half_page, history_page, history_line,
         --   history_up, history_top, history_search, history_search_back (n)
-        --                              open Core history and scroll/search
+        --                              optional aliases for native scroll/search
         --   compose (n)                compose input (also global <leader>ai)
         --   open_link (n)              open an http(s) URL under the cursor (`gx` / double-click)
         keys = {
@@ -68,36 +70,15 @@ M.defaults = {
             ["<C-j>"] = "nav_down",
             ["<C-k>"] = "nav_up",
             ["<C-l>"] = "nav_right",
-            ["<ScrollWheelUp>"] = "history_wheel",
-            ["<C-u>"] = "history_half_page",
-            ["<C-b>"] = "history_page",
-            ["<PageUp>"] = "history_page",
-            ["<C-y>"] = "history_line",
-            ["k"] = "history_up",
-            ["gg"] = "history_top",
-            ["/"] = "history_search",
-            ["?"] = "history_search_back",
             ["gx"] = "open_link",
             ["<2-LeftMouse>"] = "open_link",
         },
     },
-    -- Terminal history from Core (opened by the history_* terminal keys).
+    -- Seed Neovim's native terminal scrollback from everything Core still retains,
+    -- up to Neovim's maximum. More output can accumulate while attached.
     history = {
         enabled = true,
-        -- Most lines kept per terminal.
-        limit = 5000,
-        -- Keys in the history view. Actions: live_insert (back to the live
-        -- terminal, typing), live (back to it), compose, open_link.
-        keys = {
-            ["i"] = "live_insert",
-            ["a"] = "live_insert",
-            ["I"] = "live_insert",
-            ["A"] = "live_insert",
-            ["q"] = "live",
-            ["<Esc>"] = "live",
-            ["gx"] = "open_link",
-            ["<2-LeftMouse>"] = "open_link",
-        },
+        limit = 100000,
     },
     -- Compose split (<leader>ai): edit an agent's input with full Neovim editing.
     compose = {

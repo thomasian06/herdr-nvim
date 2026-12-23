@@ -37,6 +37,8 @@ function M.setup(opts)
     local function autoconnect()
         if type(vim.g.herdr_connection) == "string" and vim.g.herdr_connection ~= "" then
             M.connect(vim.g.herdr_connection)
+        elseif config.options.watch_on_startup then
+            state.start()
         end
     end
     if vim.v.vim_did_enter == 1 then
@@ -58,6 +60,9 @@ function M.open_tree()
 end
 function M.paths(mode)
     require("herdr.tree").paths(mode)
+end
+function M.explore(cwd)
+    return require("herdr.explore").open({ cwd = cwd })
 end
 function M.pick(opts)
     require("herdr.picker").open(opts)
@@ -152,6 +157,107 @@ function M.launch(line, opts)
             submit
         )
     end)
+end
+
+function M.rename(args)
+    local address, name = (args or ""):match("^(%S+)%s*(.*)$")
+    address = address or vim.b.herdr_address or require("herdr.tree").context().id
+    if not address then
+        return report("Usage: Herdr rename <terminal> [display name]")
+    end
+    state.when_snapshot(function(snapshot, err)
+        if not snapshot then
+            return report(err)
+        end
+        local function submit(value)
+            if value == nil then
+                return
+            end
+            api.request(
+                "terminal.label",
+                { terminal = address, labels = { [state.display_name_label] = vim.trim(value) } },
+                function(label_err)
+                    if label_err then
+                        return report(label_err)
+                    end
+                    state.refresh()
+                end
+            )
+        end
+        if name and name ~= "" then
+            return submit(name)
+        end
+        local t = state.terminal(address)
+        require("herdr.ui").input(
+            { prompt = "Terminal display name (empty resets): ", default = t and state.label(t) or "" },
+            submit
+        )
+    end)
+end
+
+function M.rename_machine(args)
+    local machine, name = (args or ""):match("^(%S+)%s*(.*)$")
+    if not machine then
+        local node = require("herdr.tree").context()
+        machine = node.kind == "machine" and node.machine or nil
+    end
+    if not machine or machine == "local" then
+        return report("Usage: Herdr rename-machine <registered machine> [new name]")
+    end
+    state.when_snapshot(function(snapshot, err)
+        if not snapshot then
+            return report(err)
+        end
+        local function submit(value)
+            value = value and vim.trim(value)
+            if not value or value == "" or value == machine then
+                return
+            end
+            vim.ui.select(
+                { "Cancel", "Rename" },
+                { prompt = "Rename " .. machine .. " to " .. value .. "? Old terminal addresses will stop working." },
+                function(choice)
+                    if choice ~= "Rename" then
+                        return
+                    end
+                    for address in pairs(require("herdr.terminal").attached()) do
+                        if state.machine(address) == machine then
+                            return report("Detach this machine's terminals before renaming it")
+                        end
+                    end
+                    api.request("machine.rename", { machine = machine, new_name = value }, function(rename_err)
+                        if rename_err then
+                            return report(rename_err)
+                        end
+                        for _, p in ipairs(config.options.profiles) do
+                            if p.name == machine then
+                                p.name = value
+                            end
+                        end
+                        if connection.active and connection.active.name == machine then
+                            connection.active.name = value
+                        end
+                        state.refresh()
+                        vim.notify(
+                            "Herdr: machine renamed to "
+                                .. value
+                                .. ". Update any saved profiles or addresses that used "
+                                .. machine
+                                .. "."
+                        )
+                    end)
+                end
+            )
+        end
+        if name and name ~= "" then
+            return submit(name)
+        end
+        require("herdr.ui").input({ prompt = "Machine name: ", default = machine }, submit)
+    end)
+end
+
+function M.detach(address)
+    require("herdr.terminal").detach(address or vim.b.herdr_address)
 end
 
 function M.stop(address)
