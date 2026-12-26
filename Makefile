@@ -5,11 +5,11 @@
 #   make fmt           format with StyLua
 #   make lint          StyLua --check + selene
 #   make typecheck     lua-language-server --check on the plugin code
-#   make test          unit, UI and integration tests (HERDR_BIN or herdr on PATH)
+#   make test          unit, UI and integration tests (HC_BIN or hc on PATH)
 #   make check         lint + typecheck + test
 
 NVIM ?= nvim
-HERDR_BIN ?= $(shell command -v herdr 2>/dev/null)
+HC_BIN ?= $(shell command -v hc 2>/dev/null)
 VIMRUNTIME ?= $(shell $(NVIM) --clean --headless -c 'lua io.write(vim.env.VIMRUNTIME)' -c q 2>&1)
 
 .PHONY: check deps deps-update fmt lint typecheck test clean
@@ -37,7 +37,7 @@ typecheck: deps
 		--configpath $(CURDIR)/.luarc.json --logpath $(CURDIR)/.tests/luals
 
 test: deps
-	HERDR_BIN=$(HERDR_BIN) $(NVIM) --headless --noplugin -u tests/init.lua -c "luafile tests/run.lua"
+	HC_BIN="$(HC_BIN)" $(NVIM) --headless --noplugin -u tests/init.lua -c "luafile tests/run.lua"
 
 clean:
 	rm -rf .tests

@@ -1,7 +1,7 @@
 {
   "_comment": "Edit this file to change what the tests run against, then run `make deps-update` to regenerate tests/deps.lock.json.",
   "neovim": "v0.12.5",
-  "herdr": "0.9.3",
+  "core": "0.1.23",
   "platforms": [
     "macos-aarch64",
     "linux-x86_64"

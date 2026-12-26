@@ -1,509 +1,567 @@
--- End to end against a real, isolated Herdr server ($HERDR_BIN or `herdr`).
 local H = dofile("tests/helpers.lua")
 local eq = MiniTest.expect.equality
 local child = H.child()
 local server
-
 local T = MiniTest.new_set({
     hooks = {
         pre_once = function()
-            server = H.start_herdr()
+            server = H.core()
         end,
         pre_case = function()
             child.setup()
-            child.lua(
-                [[
-                local bin, projects = ...
-                require("herdr").setup({
-                    herdr_bin = bin,
-                    projects_dir = projects,
-                    notify = { sound = false, message = false },
-                    auto_start = false,
-                })
-                require("herdr.connection").switch({ session = "t" })
-            ]],
-                { server.bin, server.dir }
-            )
-            H.wait_child(child, [[require("herdr.state").snapshot ~= nil]], 10000)
+            child.lua([[require('herdr').setup({hc_bin=...,terminal={auto_insert=false}})]], { server.bin })
         end,
         post_case = function()
-            child.lua([[require("herdr.connection").disconnect()]])
+            child.stop()
+            for _, t in ipairs(server.cli("ls", "--all", "--json").terminals) do
+                if t.state == "live" then
+                    server.cli("kill", t.address, "--json")
+                end
+                server.cli("rm", t.address, "--json")
+            end
         end,
         post_once = function()
-            child.stop()
             if server then
-                server.stop()
+                server.cli("server", "stop", "--json")
             end
         end,
     },
 })
 
-local function snapshot()
-    return server.request("session.snapshot").snapshot
+local function wait_screen(marker)
+    H.wait_child(
+        child,
+        ([[table.concat(vim.api.nvim_buf_get_lines(0,0,-1,false),'\n'):find(%q,1,true) ~= nil]]):format(marker)
+    )
 end
 
-local function tree_lines()
-    return child.lua_get([[vim.api.nvim_buf_get_lines(vim.fn.bufnr("herdr://tree"), 0, -1, false)]])
-end
-
---- Put the tree cursor on the first line containing `text`.
-local function tree_goto(text)
-    child.cmd("Herdr")
-    H.wait_child(child, ("vim.fn.search(%q, 'cw') > 0"):format(vim.pesc(text):gsub("%%", "\\")))
-end
-
-local function attached(pane_id)
-    return child.lua_get([[require("herdr.terminal").attached_panes()[...] ~= nil]], { pane_id })
-end
-
-T["tree lists spaces and terminals"] = function()
-    server.space("alpha")
-    server.space("beta")
-    child.lua([[require("herdr.state").refresh()]])
-    child.cmd("Herdr")
-    H.wait_child(child, [[vim.fn.search("beta", "cw") > 0]])
-    local text = table.concat(tree_lines(), "\n")
-    eq(text:find("local:t", 1, true) ~= nil, true)
-    eq(text:find("alpha", 1, true) ~= nil, true)
-    eq(text:find("beta", 1, true) ~= nil, true)
-end
-
-T["a creates a terminal in the space and opens it"] = function()
-    server.space("gamma")
-    child.lua([[require("herdr.state").refresh()]])
-    child.lua([[vim.ui.input = function(_, cb) cb("added") end]])
-    tree_goto("gamma")
-    child.type_keys("a")
-    local tab
-    vim.wait(5000, function()
-        for _, t in ipairs(snapshot().tabs) do
-            if t.label == "added" then
-                tab = t
-                return true
-            end
+T["live tree groups Core terminals by machine and working directory"] = function()
+    child.cmd("Herdr tree")
+    server.cli(
+        "run",
+        "--json",
+        "--bg",
+        "--name",
+        "build-shell",
+        "--label",
+        "project=sample-project",
+        "--",
+        "sh",
+        "-c",
+        "sleep 30"
+    )
+    wait_screen("build-shell")
+    local cwd = vim.fn.getcwd()
+    local leaf = vim.fn.fnamemodify(cwd, ":t")
+    child.lua(
+        [[local leaf = ...
+        for i, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+            if vim.endswith(line, ' ' .. leaf) then vim.api.nvim_win_set_cursor(0, {i, 0}); return end
         end
-    end, 100)
-    eq(tab ~= nil, true)
-    H.wait_child(child, [[vim.b.herdr_terminal_id ~= nil]])
+        error('short directory row missing')]],
+        { leaf }
+    )
+    eq(child.lua_get([[require('herdr.tree').context().cwd]]), cwd)
+    child.type_keys("p")
+    wait_screen(cwd)
+    eq(child.lua_get([[require('herdr.tree').context().cwd]]), cwd)
+    child.cmd("Herdr paths short")
+    eq(child.lua_get([[vim.api.nvim_get_current_line():find('/', 1, true) ~= nil]]), false)
+    eq(child.bo.filetype, "herdr")
 end
 
-T["unfocused terminals have no cursor-line or cursor-column highlight"] = function()
-    child.lua([[vim.o.cursorline, vim.o.cursorcolumn = true, true]])
-    local pane = server.space("cursor-focus").root_pane.pane_id
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    child.lua([[_G.term_win = vim.api.nvim_get_current_win()]])
-    child.cmd("stopinsert")
-    child.cmd("Herdr")
-    eq(child.lua_get([[{ vim.wo[_G.term_win].cursorline, vim.wo[_G.term_win].cursorcolumn }]]), { false, false })
-    eq(child.wo.cursorline, true)
-    child.cmd("wincmd p")
-    H.wait_child(child, [[vim.b.herdr_terminal_id ~= nil]])
-    eq({ child.wo.cursorline, child.wo.cursorcolumn }, { false, false })
-    child.cmd("stopinsert")
-end
-
-T["typing in an attached terminal reaches the pane"] = function()
-    local pane = server.space("delta").root_pane.pane_id
-    child.lua([[require("herdr.state").refresh()]])
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    vim.wait(500)
-    child.lua([[vim.api.nvim_chan_send(vim.bo.channel, "echo marker-$((40+2))\r")]])
-    server.wait_output(pane, "marker-42")
-    H.wait_child(child, [[table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find("marker%-42") ~= nil]])
-end
-
-T["history shows output that scrolled off the screen"] = function()
-    local pane = server.space("epsilon").root_pane.pane_id
-    server.request("pane.send_text", { pane_id = pane, text = "seq 1 300; echo seq-done-$((40+2))\n" })
-    server.wait_output(pane, "seq-done-42") -- not in the echoed command, unlike "300"
-    child.lua([[require("herdr.state").refresh()]])
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    child.cmd("stopinsert")
-    child.lua([[require("herdr.history").open("gg")]])
-    H.wait_child(child, [[vim.b.herdr_history == true]])
-    H.wait_child(child, [[vim.fn.search("^1$", "nw") > 0 and vim.fn.search("^300$", "nw") > 0]])
-    -- i returns to the live terminal
-    child.type_keys("i")
-    H.wait_child(child, [[vim.b.herdr_terminal_id ~= nil]])
-end
-
-T["the wheel opens history in normal mode, and is the app's in terminal mode"] = function()
-    local pane = server.space("wheel").root_pane.pane_id
-    child.lua([[require("herdr.state").refresh()]])
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    -- Terminal mode: not mapped, so Neovim passes the wheel on (Herdr's attach
-    -- scrolls, or a full-screen app that uses the mouse gets it).
-    eq(child.lua_get([[vim.fn.maparg("<ScrollWheelUp>", "t")]]), "")
-    -- Output after the last refresh (the snapshot can still say "no
-    -- scrollback"); in normal mode the wheel opens the history all the same.
-    server.request("pane.send_text", { pane_id = pane, text = "seq 1 200; echo seq-done-$((40+2))\n" })
-    server.wait_output(pane, "seq-done-42") -- not in the echoed command, unlike "200"
-    child.cmd("stopinsert")
-    -- (The child has no UI to deliver mouse events: run the mapping itself.)
-    child.lua([[vim.fn.maparg("<ScrollWheelUp>", "n", false, true).callback()]])
-    H.wait_child(child, [[vim.b.herdr_history == true and vim.fn.search("^1$", "nw") > 0]])
-end
-
-T["terminal and history windows do not scroll past their content"] = function()
-    local pane = server.space("bounds").root_pane.pane_id
-    server.request("pane.send_text", { pane_id = pane, text = "seq 1 200; echo seq-done-$((40+2))\n" })
-    server.wait_output(pane, "seq-done-42") -- not in the echoed command, unlike "200"
-    child.lua([[require("herdr.state").refresh()]])
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    child.cmd("stopinsert")
-    -- The view ends at the last line, however far <C-e> scrolls.
-    local at_bottom = [[vim.fn.line("w0") == math.max(1, vim.fn.line("$") - vim.fn.winheight(0) + 1)]]
-    local function check(what)
-        -- 'wrap' (nothing wraps: lines fit) means no horizontal scrolling.
-        eq({ what, child.wo.wrap, child.wo.sidescrolloff }, { what, true, 0 })
-        -- G, then 50 <C-e>; WinScrolled fires on redraw (the child has no UI)
-        child.lua([[vim.cmd("normal! G50\5") vim.cmd("redraw")]])
-        H.wait_child(child, at_bottom)
-    end
-    check("live terminal")
-    child.lua([[require("herdr.history").open("")]])
-    H.wait_child(child, [[vim.b.herdr_history == true and vim.fn.search("^200$", "nw") > 0]])
-    check("history")
-end
-
-T["history follows the window width, without duplicates"] = function()
-    local pane = server.space("widths").root_pane.pane_id
-    child.lua([[require("herdr.state").refresh()]])
-    child.cmd("vsplit | vertical resize 50")
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    vim.wait(500) -- the pane takes the window's width
-    -- 105-column lines while the pane is 50 wide: Herdr wraps them on screen
-    local cmd = 'for i in $(seq 1 60); do printf "L%03d %0100d\\n" $i 0; done\n'
-    server.request("pane.send_text", { pane_id = pane, text = cmd })
-    server.wait_output(pane, "L060")
-    child.cmd("stopinsert")
-    child.lua([[require("herdr.history").open("gg")]])
-    H.wait_child(child, [[vim.b.herdr_history == true and vim.fn.search("^L060", "nw") > 0]])
-    local built = [[require("herdr.history")._built[vim.api.nvim_get_current_buf()] ]]
-    eq(child.lua_get(built .. ".width"), 50)
-    -- Fullscreen: rebuilt at the new width, each line once and on one row.
+T["tree preserves its manually resized width when reopening an editor split"] = function()
+    local t = server.cli("run", "--json", "--bg", "--", "sh", "-c", "echo width-probe; exec sleep 60")
+    child.cmd("Herdr tree")
+    eq(child.lua_get([[vim.api.nvim_win_get_width(0)]]), 30)
+    child.lua([[
+        vim.g.sidebar = vim.api.nvim_get_current_win()
+        vim.api.nvim_win_set_width(vim.g.sidebar, 27)
+    ]])
     child.cmd("only")
-    H.wait_child(child, ("(%s or {}).width == vim.api.nvim_win_get_width(0)"):format(built))
-    H.wait_child(child, [[vim.fn.search("^L060 0\\+$", "nw") > 0]])
-    local lines = child.lua_get([[vim.api.nvim_buf_get_lines(0, 0, -1, false)]])
-    local seen, gaps = {}, 0
-    for _, l in ipairs(lines) do
-        local n = l:match("^L(%d%d%d) 0+%s*$")
-        if n then
-            seen[#seen + 1] = n
-        end
-        gaps = gaps + (l:find("not loaded", 1, true) and 1 or 0)
-    end
-    eq({ #seen, seen[1], seen[60], gaps }, { 60, "001", "060", 0 })
+    child.cmd("Herdr attach " .. t.address)
+    wait_screen("width-probe")
+    eq(child.lua_get([[vim.api.nvim_win_get_width(vim.g.sidebar)]]), 27)
+    eq(child.wo.winfixwidth, false)
+    child.cmd("close")
+    eq(child.bo.filetype, "herdr")
+    child.cmd("Herdr attach " .. t.address)
+    wait_screen("width-probe")
+    eq(child.lua_get([[vim.api.nvim_win_get_width(vim.g.sidebar)]]), 27)
 end
 
-T["d closes a terminal"] = function()
-    local created = server.space("zeta")
-    local tab_id = created.tab.tab_id
-    child.lua([[require("herdr.state").refresh()]])
-    child.lua([[vim.fn.confirm = function() return 1 end]])
-    tree_goto("zeta")
-    child.type_keys("j") -- the space's terminal
-    child.type_keys("d")
-    local gone = vim.wait(5000, function()
-        for _, t in ipairs(snapshot().tabs) do
-            if t.tab_id == tab_id then
-                return false
-            end
-        end
-        return true
-    end, 100)
-    eq(gone, true)
+T["short directory paths disambiguate identical leaf names on a machine"] = function()
+    local base = vim.uv.fs_realpath(vim.env.XDG_DATA_HOME)
+    for _, parent in ipairs({ "first", "second" }) do
+        local cwd = base .. "/" .. parent .. "/same-name"
+        vim.fn.mkdir(cwd, "p")
+        server.cli("run", "--json", "--bg", "--cwd", cwd, "--", "sleep", "60")
+    end
+    child.cmd("Herdr tree")
+    wait_screen(base .. "/first/same-name")
+    wait_screen(base .. "/second/same-name")
 end
 
-T["K and J reorder spaces and terminals"] = function()
-    local created = server.space("reorder")
-    local ws_id = created.workspace.workspace_id
-    local second = server.request("tab.create", { workspace_id = ws_id, label = "second", focus = false }).tab.tab_id
-    local function spaces()
-        return vim.tbl_map(function(ws)
-            return ws.workspace_id
-        end, snapshot().workspaces)
-    end
-    local function tabs()
-        local ids = {}
-        for _, tab in ipairs(snapshot().tabs) do
-            if tab.workspace_id == ws_id then
-                ids[#ids + 1] = tab.tab_id
-            end
-        end
-        return ids
-    end
-    --- Poll Herdr until fn() is true (a deadline, as each poll waits on a request).
-    local function eventually(fn)
-        local deadline = vim.uv.hrtime() + 5e9
-        while vim.uv.hrtime() < deadline do
-            if fn() then
-                return true
-            end
-            vim.wait(100)
-        end
-        return fn()
-    end
-    local at = vim.fn.index(spaces(), ws_id)
-    eq(tabs(), { created.tab.tab_id, second })
-    child.lua([[require("herdr.state").refresh()]])
+T["tree nests subfolders under their project even without a terminal at the project root"] = function()
+    local base = vim.uv.fs_realpath(vim.env.XDG_DATA_HOME)
+    local project = base .. "/sample-project"
+    local cwd = project .. "/src/tools"
+    vim.fn.mkdir(cwd, "p")
+    child.lua(
+        [[local bin, root = ...; require('herdr').setup({ hc_bin = bin, projects_dir = root })]],
+        { server.bin, base }
+    )
+    server.cli("run", "--json", "--bg", "--cwd", cwd, "--name", "nested-terminal", "--", "sleep", "60")
+    child.cmd("Herdr tree")
+    wait_screen("nested-terminal")
+    child.lua([[assert(vim.fn.search(' sample-project$', 'w') > 0)]])
+    eq(child.lua_get([[require('herdr.tree').context().cwd]]), project)
+    child.type_keys("<CR>")
+    eq(child.fn.search("nested-terminal", "nw"), 0)
+    child.type_keys("<CR>")
+    wait_screen("nested-terminal")
+    child.lua([[assert(vim.fn.search(' tools$', 'w') > 0)]])
+    eq(child.lua_get([[require('herdr.tree').context().cwd]]), cwd)
+end
 
-    -- K, then J at once: the space moves up and back, and the cursor stays on it.
-    tree_goto("reorder")
-    child.type_keys("K")
-    child.type_keys("J")
+T["tree follows cd without changing Neovim's working directory"] = function()
+    local base = vim.uv.fs_realpath(vim.env.XDG_DATA_HOME)
+    local from, to = base .. "/cwd-before", base .. "/cwd-after"
+    vim.fn.mkdir(from, "p")
+    vim.fn.mkdir(to, "p")
+    local editor_cwd = child.fn.getcwd()
+    local t = server.cli(
+        "run",
+        "--json",
+        "--bg",
+        "--cwd",
+        from,
+        "--",
+        "sh",
+        "-c",
+        [[echo cwd-ready; read -r go; cd "$1" || exit; while read -r keep; do :; done]],
+        "cwd-test",
+        to
+    )
+    child.cmd("Herdr tree")
+    wait_screen("cwd-before")
     eq(
-        eventually(function()
-            return vim.fn.index(spaces(), ws_id) == at
+        vim.wait(5000, function()
+            return server.cli("read", t.address, "--json").text:find("cwd-ready", 1, true) ~= nil
         end),
         true
     )
-    child.type_keys("K")
-    eq(
-        eventually(function()
-            return vim.fn.index(spaces(), ws_id) == at - 1
-        end),
-        true
-    )
-    H.wait_child(child, [[vim.api.nvim_get_current_line():find("reorder", 1, true) ~= nil]])
-
-    -- A terminal moves among its space's terminals, and the cursor follows it.
-    -- (The tree is still open: search in it rather than toggling it.)
-    H.wait_child(child, [[vim.fn.search("second", "cw") > 0]])
-    child.type_keys("K")
-    eq(
-        eventually(function()
-            return tabs()[1] == second
-        end),
-        true
-    )
-    H.wait_child(child, [[vim.api.nvim_get_current_line():find("second", 1, true) ~= nil]])
-    -- Already first: K does nothing.
-    child.type_keys("K")
-    vim.wait(300)
-    eq(tabs()[1], second)
+    server.cli("send", t.address, "go", "--json")
+    wait_screen("cwd-after")
+    eq(child.fn.search("cwd-before", "nw"), 0)
+    child.lua([[assert(vim.fn.search(' cwd-after$', 'w') > 0, 'new directory group missing')]])
+    eq(child.lua_get([[require('herdr.tree').context().cwd]]), to)
+    eq(child.fn.getcwd(), editor_cwd)
 end
 
-T["opening a herdr:// buffer attaches its pane (Harpoon, :edit)"] = function()
-    local pane = server.space("eta").root_pane.pane_id
-    child.lua([[require("herdr.connection").disconnect()]])
-    child.cmd("edit herdr://local:t/" .. pane .. "/eta")
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane), 10000)
-    eq(child.lua_get([[require("herdr.connection").label(require("herdr.connection").active)]]), "local:t")
-    eq(attached(pane), true)
-end
-
-T["a new space starts in projects_dir"] = function()
-    child.lua([[require("herdr").new_space("theta")]])
-    local cwd
-    vim.wait(5000, function()
-        local snap = snapshot()
-        for _, w in ipairs(snap.workspaces) do
-            if w.label == "theta" then
-                for _, p in ipairs(snap.panes) do
-                    if p.workspace_id == w.workspace_id then
-                        cwd = p.cwd
-                        return true
-                    end
-                end
-            end
-        end
-    end, 100)
-    eq(vim.uv.fs_realpath(cwd or ""), vim.uv.fs_realpath(server.dir))
-end
-
-T["picker lists spaces and terminals"] = function()
-    server.space("iota")
-    child.lua([[require("snacks").setup({ picker = { enabled = true } }); require("herdr.state").refresh()]])
-    child.lua([[require("herdr").pick()]])
-    -- The picker updates live, so the new space appears once the snapshot has it.
-    H.wait_child(
-        child,
-        [[Snacks.picker.get()[1] ~= nil and vim.tbl_contains(vim.tbl_map(function(i) return i.name end, Snacks.picker.get()[1]:items()), "iota")]]
-    )
-    child.lua([[Snacks.picker.get()[1]:close()]])
-end
-
-T["<leader>ai composes input in a buffer and sends it"] = function()
-    local pane = server.space("lambda").root_pane.pane_id
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    child.cmd("stopinsert")
-    child.type_keys(" ai")
-    H.wait_child(child, [[vim.api.nvim_buf_get_name(0):find("herdr%-compose://") ~= nil]])
-    eq(child.fn.mode(), "i")
-    child.type_keys("echo composed-$((1+1))", "<C-s>")
-    server.wait_output(pane, "composed-2")
-    H.wait_child(child, [[vim.b.herdr_terminal_id ~= nil]]) -- back in the terminal
-    eq(#child.api.nvim_tabpage_list_wins(0), 1) -- compose split closed
-end
-
---- Make a shell pane report itself as an agent (like Herdr's agent integrations).
-local function report_agent(pane, state_)
-    server.request("pane.report_agent", { pane_id = pane, source = "herdr-nvim-test", agent = "pi", state = state_ })
-end
-
-T["compose sends to an agent with agent.prompt"] = function()
-    local pane = server.space("nu").root_pane.pane_id
-    report_agent(pane, "idle")
+T["renaming a terminal from the tree and from its buffer preserves its Core address"] = function()
+    local launched = server.cli("run", "--json", "--bg", "--name", "rename-probe", "--", "sleep", "60")
+    local t = server.cli("get", launched.address, "--json")
+    child.cmd("Herdr tree")
+    wait_screen("rename-probe")
     child.lua([[
-        _G.methods = {}
-        local api = require("herdr.api")
-        local request = api.request
-        api.request = function(method, ...) table.insert(_G.methods, method); return request(method, ...) end
-        require("herdr.state").refresh()
+        vim.fn.search('rename-probe', 'w')
+        vim.ui.input = function(opts, cb)
+            assert(opts.default == 'rename-probe')
+            cb('First display name')
+        end
     ]])
-    H.wait_child(child, ([[(require("herdr.state").pane(%q) or {}).agent == "pi"]]):format(pane))
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    child.cmd("stopinsert")
-    child.type_keys(" ai", "echo prompted-$((2+3))", "<C-s>")
-    server.wait_output(pane, "prompted-5")
-    eq(vim.tbl_contains(child.lua_get("_G.methods"), "agent.prompt"), true)
+    child.type_keys("r")
+    wait_screen("First display name")
+    child.type_keys("<CR>")
+    H.wait_child(child, ([[vim.b.herdr_address == %q]]):format(t.address))
+    child.cmd("Herdr rename " .. t.address .. " Second display name")
+    H.wait_child(
+        child,
+        ([[require('herdr.state').label(require('herdr.state').terminal(%q)) == 'Second display name']]):format(
+            t.address
+        )
+    )
+    local after = server.cli("get", "rename-probe", "--json")
+    eq(after.address, t.address)
+    eq(after.pid, t.pid)
+    child.lua([[vim.ui.input = function(_, cb) cb('') end]])
+    child.cmd("Herdr rename")
+    H.wait_child(
+        child,
+        ([[require('herdr.state').label(require('herdr.state').terminal(%q)) == 'rename-probe']]):format(t.address)
+    )
 end
 
-T["statuses: done until seen, with a notification"] = function()
-    local pane = server.space("xi").root_pane.pane_id
+T["launch, attach, detach, reopen the same process, and stop explicitly"] = function()
+    child.cmd([[Herdr launch printf 'launch-marker\n'; exec sleep 60]])
+    wait_screen("launch-marker")
+    local address = child.lua_get("vim.b.herdr_address")
+    local before = server.cli("get", address, "--json").pid
+    child.cmd("bdelete!")
+    eq(server.cli("get", address, "--json").pid, before)
+    child.setup()
+    child.lua([[require('herdr').setup({hc_bin=...,terminal={auto_insert=false}})]], { server.bin })
+    child.cmd("Herdr attach " .. address)
+    wait_screen("launch-marker")
+    eq(server.cli("get", address, "--json").pid, before)
+    child.lua([[vim.ui.select = function(_, _, cb) cb('Stop') end]])
+    child.cmd("Herdr stop " .. address)
+    eq(
+        vim.wait(5000, function()
+            return server.cli("get", address, "--json").state == "finished"
+        end),
+        true
+    )
+end
+
+T["attach buffer closes when the directly launched process exits with an error"] = function()
+    local t = server.cli("run", "--json", "--bg", "--", "sh", "-c", "echo exit-ready; read -r go; exit 7")
+    child.cmd("Herdr attach " .. t.address)
+    wait_screen("exit-ready")
+    local buf = child.fn.bufnr()
+    server.cli("keys", t.address, "enter", "--json")
+    H.wait_child(child, ([[not vim.api.nvim_buf_is_valid(%d) or not vim.bo[%d].buflisted]]):format(buf, buf))
+    eq(server.cli("get", t.address, "--json").exit_code, 7)
+end
+
+T["child exit returns to the shell and detach leaves the shell running"] = function()
+    local script = [[
+        sh -c 'echo child-ready; read -r go; exit 7'
+        echo back-to-shell
+        read -r done
+    ]]
+    local t = server.cli("run", "--json", "--bg", "--", "sh", "-c", script)
+    child.cmd("Herdr attach " .. t.address)
+    wait_screen("child-ready")
+    local buf = child.fn.bufnr()
+    server.cli("keys", t.address, "enter", "--json")
+    wait_screen("back-to-shell")
+    eq(child.fn.bufnr(), buf)
+    child.cmd("Herdr detach")
+    H.wait_child(child, ([[not vim.api.nvim_buf_is_valid(%d) or not vim.bo[%d].buflisted]]):format(buf, buf))
+    eq(server.cli("get", t.address, "--json").state, "live")
+    child.cmd("Herdr attach " .. t.address)
+    wait_screen("back-to-shell")
+    buf = child.fn.bufnr()
+    server.cli("keys", t.address, "enter", "--json")
+    H.wait_child(child, ([[not vim.api.nvim_buf_is_valid(%d) or not vim.bo[%d].buflisted]]):format(buf, buf))
+end
+
+T["local tree launches locally with a remote default and opens the terminal in a split and tab"] = function()
     child.lua([[
-        _G.sounds = {}
-        require("herdr.notify").play = function(kind) table.insert(_G.sounds, kind) end
+        require('herdr.connection').active = { name = 'work', remote = 'work.dev' }
+        vim.ui.input = function() error('a must open a shell without a prompt') end
     ]])
-    report_agent(pane, "working")
-    H.wait_child(
-        child,
-        ([[require("herdr.state").pane_status(require("herdr.state").pane(%q) or {}) == "working"]]):format(pane)
+    child.cmd("Herdr tree")
+    H.wait_child(child, [[require('herdr.state').snapshot ~= nil]])
+    child.lua([[assert(vim.fn.search(' local$', 'w') > 0)]])
+    child.type_keys("a")
+    H.wait_child(child, [[vim.b.herdr_address ~= nil and vim.bo.buftype == 'terminal']])
+    local address = child.lua_get("vim.b.herdr_address")
+    eq(address:find("/", 1, true), nil)
+    local shell = server.cli("get", address, "--json")
+    eq(shell.cwd, child.fn.getcwd())
+    eq(shell.state, "live")
+    local pid = assert(shell.pid, "Core did not report the shell PID")
+    child.cmd("Herdr tree")
+    H.wait_child(child, ([[require('herdr.state').terminal(%q) ~= nil]]):format(address))
+    child.lua(
+        [[
+        local state = require('herdr.state')
+        local label = state.label(assert(state.terminal(...)))
+        for row, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+            if line:find(label, 1, true) then vim.api.nvim_win_set_cursor(0, {row, 0}); break end
+        end
+        vim.g.test_tree_win = vim.api.nvim_get_current_win()
+    ]],
+        { address }
     )
-    report_agent(pane, "idle") -- finished, and nobody has looked at it yet
-    H.wait_child(
-        child,
-        ([[require("herdr.state").pane_status(require("herdr.state").pane(%q) or {}) == "done"]]):format(pane)
+    local wins = child.fn.winnr("$")
+    child.type_keys("s")
+    eq(child.fn.winnr("$"), wins + 1)
+    eq(child.lua_get("vim.b.herdr_address"), address)
+    child.lua([[vim.api.nvim_set_current_win(vim.g.test_tree_win)]])
+    local tabs = child.fn.tabpagenr("$")
+    child.type_keys("t")
+    eq(child.fn.tabpagenr("$"), tabs + 1)
+    eq(child.lua_get("vim.b.herdr_address"), address)
+    eq(server.cli("get", address, "--json").pid, pid)
+end
+
+T["A launches a program in the selected directory without creating a space"] = function()
+    child.lua([[require('herdr.connection').active = { name = 'work', remote = 'work.dev' }]])
+    local cwd = vim.uv.fs_realpath(vim.env.XDG_DATA_HOME)
+    server.cli("run", "--json", "--bg", "--cwd", cwd, "--name", "directory-shell", "--", "sleep", "60")
+    child.cmd("Herdr paths full")
+    child.cmd("Herdr tree")
+    wait_screen(cwd)
+    child.lua(
+        [[local cwd = ...
+        local found = false
+        for row, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+            if vim.endswith(line, cwd) then
+                vim.api.nvim_win_set_cursor(0, {row, 0})
+                found = true
+                break
+            end
+        end
+        assert(found, 'directory group missing')
+        vim.ui.input = function(opts, cb)
+            assert(opts.prompt == 'Launch on local (' .. cwd .. '): ', opts.prompt)
+            cb('echo directory-marker; exec sleep 60')
+        end
+    ]],
+        { cwd }
     )
-    H.wait_child(child, [[vim.tbl_contains(_G.sounds, "done")]])
+    child.type_keys("A")
+    wait_screen("directory-marker")
+    local address = child.lua_get("vim.b.herdr_address")
+    eq(address:find("/", 1, true), nil)
+    eq(server.cli("get", address, "--json").cwd, cwd)
+    child.cmd("Herdr tree")
+    wait_screen("directory-shell")
     eq(
         child.lua_get(
-            [[require("herdr.state").workspace_status(require("herdr.state").pane(...).workspace_id)]],
-            { pane }
+            [[ (function(cwd)
+        return #vim.tbl_filter(function(line) return vim.endswith(line, cwd) end,
+            vim.api.nvim_buf_get_lines(0, 0, -1, false))
+    end)(...) ]],
+            { cwd }
         ),
-        "done"
+        1
     )
-    -- Viewing its terminal marks it seen.
-    child.lua([[require("herdr").open(...)]], { pane })
+end
+
+T["compose uses Core send without an attached client, and preview reads the screen"] = function()
+    local t =
+        server.cli("run", "--json", "--bg", "--", "sh", "-c", [[read -r line; printf 'got:%s\n' "$line"; sleep 30]])
+    child.cmd("Herdr compose " .. t.address)
+    H.wait_child(child, [[vim.b.herdr_compose_from ~= nil]])
+    child.lua([[
+        vim.cmd('stopinsert')
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, {'probe-' .. (40 + 2)})
+        require('herdr.compose').submit()
+    ]])
+    eq(
+        vim.wait(5000, function()
+            return server.cli("read", t.address, "--json").text:find("got:probe-42", 1, true) ~= nil
+        end),
+        true
+    )
+    child.cmd("Herdr preview " .. t.address)
+    wait_screen("got:probe-42")
+end
+
+T["hybrid picker toggles files and processes and filters files by live terminal directory"] = function()
+    local base = vim.uv.fs_realpath(vim.env.XDG_DATA_HOME)
+    base = base .. "/picker-files"
+    local live, other = base .. "/live", base .. "/live-other"
+    vim.fn.mkdir(live, "p")
+    vim.fn.mkdir(other, "p")
+    vim.fn.writefile({ "file preview marker" }, live .. "/live-file.txt")
+    vim.fn.writefile({ "outside the live directory" }, other .. "/other-file.txt")
+    local t = server.cli(
+        "run",
+        "--json",
+        "--bg",
+        "--cwd",
+        live,
+        "--name",
+        "explore-probe",
+        "--",
+        "sh",
+        "-c",
+        "echo process-preview-marker; exec sleep 60"
+    )
+    child.lua([[require('snacks').setup({ picker = { enabled = true }, image = { enabled = false } })]])
+    child.cmd("Herdr explore " .. base)
+    child.lua([[
+        _G.p = assert(Snacks.picker.get({source='herdr_explore',tab=false})[1], 'picker did not open')
+        _G.files = function()
+            local matches = {}
+            for _, i in ipairs(_G.p.finder.items) do
+                if i.file then matches[#matches+1] = vim.fs.normalize(i.file) end
+            end
+            table.sort(matches)
+            return table.concat(matches, '|')
+        end
+        _G.process_count = function()
+            return #vim.tbl_filter(function(i) return i.terminal ~= nil end, _G.p.finder.items)
+        end
+    ]])
+    H.wait_child(child, [[_G.process_count() == 1 and _G.files() == 'live-other/other-file.txt|live/live-file.txt']])
+    child.type_keys("<C-l>")
+    H.wait_child(child, [[_G.process_count() == 1 and _G.files() == 'live/live-file.txt']])
+    child.type_keys("<C-g>")
+    H.wait_child(child, [[_G.process_count() == 0 and _G.files() == 'live/live-file.txt']])
     H.wait_child(
         child,
-        ([[require("herdr.state").pane_status(require("herdr.state").pane(%q)) == "idle"]]):format(pane)
+        [[vim.api.nvim_buf_is_valid(_G.p.preview.win.buf) and
+        table.concat(vim.api.nvim_buf_get_lines(_G.p.preview.win.buf, 0, -1, false), '\n'):find('file preview marker', 1, true) ~= nil]]
     )
+    child.type_keys("<CR>")
+    H.wait_child(child, ([[vim.api.nvim_buf_get_name(0) == %q]]):format(live .. "/live-file.txt"))
+
+    child.cmd("Herdr explore " .. base)
+    child.lua([=[_G.p = Snacks.picker.get({source='herdr_explore',tab=false})[1]]=])
+    H.wait_child(child, [[_G.p and _G.p.input.win:win_valid()]])
+    child.type_keys("<C-g>", "<C-g>")
+    H.wait_child(child, [[_G.process_count() == 1 and _G.files() == '']])
+    H.wait_child(
+        child,
+        [[vim.api.nvim_buf_is_valid(_G.p.preview.win.buf) and
+        table.concat(vim.api.nvim_buf_get_lines(_G.p.preview.win.buf, 0, -1, false), '\n'):find('process-preview-marker', 1, true) ~= nil]]
+    )
+    child.type_keys("<CR>")
+    H.wait_child(child, ([[vim.b.herdr_address == %q]]):format(t.address))
 end
 
-T["a compose draft survives closing"] = function()
-    local pane = server.space("mu").root_pane.pane_id
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    child.cmd("stopinsert")
-    child.type_keys(" ai", "half a thought", "<Esc>", "q")
-    H.wait_child(child, [[vim.b.herdr_terminal_id ~= nil]])
-    child.cmd("stopinsert")
-    child.type_keys(" ai")
-    H.wait_child(child, [[vim.api.nvim_buf_get_name(0):find("herdr%-compose://") ~= nil]])
-    eq(child.api.nvim_buf_get_lines(0, 0, -1, false), { "half a thought" })
-end
-
-T["<leader>ai from a code window composes for the last terminal"] = function()
-    local pane = server.space("omicron").root_pane.pane_id
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    child.cmd("stopinsert")
-    child.cmd("vsplit | enew") -- a "code" window, terminal still visible
-    child.type_keys(" ai")
-    H.wait_child(child, [[vim.api.nvim_buf_get_name(0):find("herdr%-compose://") ~= nil]])
-    eq(child.lua_get("vim.b.herdr_pane_id"), pane)
-end
-
-T["<leader>ai with no terminal open asks which agent"] = function()
-    local pane = server.space("pi-space").root_pane.pane_id
+T["both pickers put waiting processes before working and idle processes"] = function()
+    for _, status in ipairs({ "idle", "working", "blocked" }) do
+        local command = ([[printf '\033]7501;state=%s:app=probe\007'; exec sleep 60]]):format(status)
+        local t = server.cli("run", "--json", "--bg", "--name", status .. "-probe", "--", "sh", "-c", command)
+        eq(
+            vim.wait(5000, function()
+                local current = server.cli("get", t.address, "--json")
+                return type(current.status) == "table" and current.status.state == status
+            end),
+            true
+        )
+    end
     child.lua([[
-        require("herdr.state").refresh()
-        vim.ui.select = function(items, _, cb)
-            for _, p in ipairs(items) do
-                if p.pane_id == _G.want then return cb(p) end
+        require('snacks').setup({ picker = { enabled = true }, image = { enabled = false } })
+        _G.process_order = function(source)
+            local p = Snacks.picker.get({source=source, tab=false})[1]
+            if not p then return '' end
+            local names = {}
+            for _, item in ipairs(p.finder.items) do
+                if item.terminal then names[#names+1] = item.name end
+            end
+            return table.concat(names, '|')
+        end
+    ]])
+    child.cmd("Herdr pick")
+    H.wait_child(child, [[_G.process_order('herdr') == 'blocked-probe|working-probe|idle-probe']])
+    child.lua([=[Snacks.picker.get({source='herdr', tab=false})[1]:close()]=])
+    child.cmd("Herdr explore")
+    H.wait_child(child, [[_G.process_order('herdr_explore') == 'blocked-probe|working-probe|idle-probe']])
+end
+
+T["visiting a done terminal clears its local status until the next completion"] = function()
+    local script = [[
+        printf '\033]7501;state=done:app=probe\007'
+        read -r first
+        printf '\033]7501;state=working:app=probe\007'
+        read -r second
+        printf '\033]7501;state=done:app=probe\007'
+        exec sleep 60
+    ]]
+    local t = server.cli("run", "--json", "--bg", "--name", "seen-probe", "--", "sh", "-c", script)
+    local function wait_status(word)
+        H.wait_child(
+            child,
+            ([[ (function()
+            local state = require('herdr.state')
+            local t = state.terminal(%q)
+            if not t then return false end
+            local _, observed = state.status(t)
+            return observed == %q
+        end)() ]]):format(t.address, word)
+        )
+    end
+    child.cmd("Herdr tree")
+    wait_status("done")
+    child.cmd("Herdr attach " .. t.address)
+    wait_status("idle")
+    eq(server.cli("get", t.address, "--json").status.state, "done")
+    child.lua([[vim.g.test_terminal_win = vim.api.nvim_get_current_win()]])
+    child.cmd("Herdr tree")
+    server.cli("keys", t.address, "enter", "--json")
+    wait_status("working")
+    server.cli("keys", t.address, "enter", "--json")
+    wait_status("done")
+    child.lua([[vim.api.nvim_set_current_win(vim.g.test_terminal_win)]])
+    wait_status("idle")
+end
+
+T["scrolling into Core history keeps the native terminal and its colors"] = function()
+    local script = [[
+        printf '\033[31mRED-HISTORY\033[0m\n'
+        printf '\033[34mBLUE-HISTORY\033[0m\n'
+        i=0; while [ "$i" -lt 80 ]; do echo "line $i"; i=$((i+1)); done
+        echo live-marker
+        exec sleep 60
+    ]]
+    local t = server.cli("run", "--bg", "--json", "--", "sh", "-c", script)
+    child.cmd("Herdr attach " .. t.address)
+    wait_screen("live-marker")
+    child.lua([[vim.g.probe_buf=vim.api.nvim_get_current_buf(); vim.o.mouse='a']])
+    child.type_keys("G", "z", "b")
+    child.lua([[vim.g.probe_top = vim.fn.line('w0'); vim.api.nvim_input_mouse('wheel', 'up', '', 0, 5, 10)]])
+    H.wait_child(child, [[vim.fn.line('w0') < vim.g.probe_top]])
+    child.type_keys("gg")
+    wait_screen("RED-HISTORY")
+    eq(child.lua_get([[vim.api.nvim_get_current_buf() == vim.g.probe_buf]]), true)
+    child.lua([[vim.cmd('redraw!')]])
+    eq(
+        child.lua_get([[ (function()
+        for row=1,vim.o.lines-3 do
+            if vim.fn.screenstring(row,1) == 'R' and vim.fn.screenstring(row+1,1) == 'B' then
+                return vim.fn.screenattr(row,1) ~= vim.fn.screenattr(row+1,1)
             end
         end
-    ]])
-    child.lua("_G.want = ...", { pane })
-    H.wait_child(child, ([[require("herdr.state").pane(%q) ~= nil]]):format(pane))
-    child.type_keys(" ai")
-    H.wait_child(child, [[vim.api.nvim_buf_get_name(0):find("herdr%-compose://") ~= nil]])
-    eq(child.lua_get("vim.b.herdr_pane_id"), pane)
-end
-
-T["a restarted server is reconnected and terminals reattach"] = function()
-    local pane = server.space("sigma").root_pane.pane_id
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    child.lua([[
-        _G.events = {}
-        for _, e in ipairs({ "HerdrDisconnected", "HerdrReconnected" }) do
-            vim.api.nvim_create_autocmd("User", { pattern = e, callback = function() table.insert(_G.events, e) end })
-        end
-    ]])
-    server.restart()
-    server.space("rho") -- something new to see once reconnected
-    child.lua([[require("herdr.state").refresh()]]) -- next request notices the drop
-    H.wait_child(child, [[vim.tbl_contains(_G.events, "HerdrReconnected")]], 20000)
-    eq(child.lua_get("_G.events[1]"), "HerdrDisconnected")
-    H.wait_child(
-        child,
-        [[(function()
-        for _, w in ipairs((require("herdr.state").snapshot or {}).workspaces or {}) do
-            if w.label == "rho" then return true end
-        end
         return false
-    end)()]],
-        10000
-    )
-    -- Herdr restores panes after a restart; the open terminal is attached again.
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane), 10000)
-    vim.wait(500)
-    child.lua([[vim.api.nvim_chan_send(vim.bo.channel, "echo back-$((6*7))\r")]])
-    server.wait_output(pane, "back-42")
-end
-
-T["a terminal re-attached while hidden gets terminal window options when shown"] = function()
-    -- Global options as in LazyVim: 'list' would show trailing spaces as "-".
-    child.lua([[vim.o.list, vim.o.number, vim.o.relativenumber = true, true, true]])
-    local pane = server.space("tau").root_pane.pane_id
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    child.cmd("stopinsert")
-    child.cmd("enew") -- the terminal is hidden when the connection drops
-
-    server.restart()
-    child.lua([[require("herdr.state").refresh()]]) -- next request notices the drop
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane), 20000)
-
-    -- Shown again in a window that had a regular buffer.
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, [[vim.b.herdr_terminal_id ~= nil]])
-    eq(
-        child.lua_get([[{ vim.wo.list, vim.wo.number, vim.wo.relativenumber, vim.wo.signcolumn, vim.wo.foldcolumn }]]),
-        { false, false, false, "no", "0" }
+    end)() ]]),
+        true
     )
 end
 
-T["disconnect detaches everything"] = function()
-    local pane = server.space("kappa").root_pane.pane_id
-    child.lua([[require("herdr.state").refresh()]])
-    child.lua([[require("herdr").open(...)]], { pane })
-    H.wait_child(child, ([[require("herdr.terminal").attached_panes()[%q] ~= nil]]):format(pane))
-    child.lua([[require("herdr.connection").disconnect()]])
-    eq(child.lua_get([[vim.tbl_count(require("herdr.terminal").attached_panes())]]), 0)
-    eq(child.lua_get([[require("herdr.connection").active]]), vim.NIL)
+T["terminal scrolling allows eight blank rows past the end, but no more"] = function()
+    local t = server.cli("run", "--bg", "--json", "--", "sh", "-c", "seq 80; echo bottom-probe; exec sleep 60")
+    -- Create both splits before attaching so starting the mouse test does not
+    -- race a PTY resize and repaint in the terminal being scrolled.
+    child.cmd("vertical new")
+    child.cmd("Herdr attach " .. t.address)
+    wait_screen("bottom-probe")
+    child.type_keys("G", "z", "b")
+    child.lua([[
+        _G.blank_rows = function(win)
+            local info = vim.fn.getwininfo(win)[1]
+            return info.topline + info.height - 1 - vim.api.nvim_buf_line_count(info.bufnr)
+        end
+    ]])
+    child.type_keys("9", "9", "<C-e>")
+    eq(child.lua_get([[_G.blank_rows(vim.api.nvim_get_current_win())]]), 8)
+    child.type_keys("z", "b")
+    child.lua([[
+        vim.g.probe_win = vim.api.nvim_get_current_win()
+        vim.o.mouse = 'a'
+    ]])
+    child.cmd("wincmd p")
+    child.lua([[
+        local pos = vim.api.nvim_win_get_position(vim.g.probe_win)
+        _G.wheel_down = function()
+            vim.api.nvim_input_mouse('wheel', 'down', '', 0, pos[1] + 5, pos[2] + 4)
+        end
+    ]])
+    for _ = 1, 15 do
+        child.lua([[_G.wheel_down()]])
+        child.cmd("redraw")
+    end
+    eq(child.lua_get([[_G.blank_rows(vim.g.probe_win)]]), 8)
+    eq(child.lua_get([[vim.api.nvim_get_current_win() ~= vim.g.probe_win]]), true)
+end
+
+T["gx opens a URL rendered in an attached Core terminal"] = function()
+    child.cmd([[Herdr launch printf '\033[34mhttps://example.com/pi-%s\033[0m\n' '42'; exec sleep 60]])
+    wait_screen("https://example.com/pi-42")
+    child.lua([[
+        vim.ui.open = function(url) vim.g.herdr_test_opened = url end
+        vim.fn.search('https://example.com/pi-42', 'w')
+    ]])
+    child.type_keys("gx")
+    H.wait_child(child, [[vim.g.herdr_test_opened == 'https://example.com/pi-42']])
 end
 
 return T

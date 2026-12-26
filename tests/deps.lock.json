@@ -1,14 +1,14 @@
 {
-  "herdr": {
+  "core": {
     "linux-x86_64": {
-      "sha256": "18a8dc65f1c2fa485884344356dea1cfd911c6f06cf46fa78e193f4087f4dba7",
-      "url": "https://github.com/herdrdev/herdr/releases/download/v0.9.3/herdr-linux-x86_64"
+      "sha256": "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d",
+      "url": "https://releases.herdr.dev/core/0.1.23/herdr-core-linux-x86_64.tar.gz"
     },
     "macos-aarch64": {
-      "sha256": "5173a3e0ae42d5d1ab7ebfa5d5e6329f7c3d23f8e1a3677c7ce3231da2884157",
-      "url": "https://github.com/herdrdev/herdr/releases/download/v0.9.3/herdr-macos-aarch64"
+      "sha256": "42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09",
+      "url": "https://releases.herdr.dev/core/0.1.23/herdr-core-macos-aarch64.tar.gz"
     },
-    "version": "0.9.3"
+    "version": "0.1.23"
   },
   "neovim": {
     "linux-x86_64": {
@@ -23,11 +23,11 @@
   },
   "plugins": {
     "mini.test": {
-      "commit": "3cc4c29be99531b3fc4fb99f3fa964b492166728",
+      "commit": "e0ef84ad615f8348f451ee29b1d220cb93f6946c",
       "url": "https://github.com/nvim-mini/mini.test"
     },
     "snacks.nvim": {
-      "commit": "882c996cf28183f4d63640de0b4c02ec886d01f2",
+      "commit": "c3c86b1f7bd0b5da81f04d6a36b137ae50f2f44e",
       "url": "https://github.com/folke/snacks.nvim"
     }
   }

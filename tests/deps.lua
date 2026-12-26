@@ -8,7 +8,6 @@
 --   nvim -l tests/deps.lua update                 regenerate the lock file
 --   nvim -l tests/deps.lua install                install pinned plugins
 --   nvim -l tests/deps.lua install-nvim           download the locked Neovim, print its binary
---   nvim -l tests/deps.lua install-herdr          download the locked Herdr, print its binary
 --
 -- Everything is downloaded into .tests/ and verified against the lock.
 
@@ -108,7 +107,7 @@ end
 
 local function update()
     local want = read_json(versions_path) or die("missing " .. versions_path)
-    local lock = { plugins = {}, neovim = { version = want.neovim }, herdr = { version = want.herdr } }
+    local lock = { plugins = {}, neovim = { version = want.neovim }, core = { version = want.core } }
 
     for name, url in pairs(want.plugins) do
         local out = run({ "git", "ls-remote", url, "HEAD" })
@@ -117,20 +116,26 @@ local function update()
         io.write(("plugin %-12s %s\n"):format(name, commit))
     end
 
-    local manifest = vim.json.decode(run({ "curl", "-fsSL", "https://herdr.dev/latest.json" }))
-    local hv = want.herdr
-    local rel = manifest.releases[hv] or die("herdr " .. hv .. " not in herdr.dev/latest.json")
+    local old = read_json(lock_path) or {}
+    local targets
     for _, p in ipairs(want.platforms) do
-        local url, sha = rel.assets[p], rel.sha256 and rel.sha256[p]
-        if not (url and sha) then
-            die("herdr " .. hv .. " has no " .. p .. " asset")
+        local known = old.core and old.core.version == want.core and old.core[p]
+        if not known then
+            if not targets then
+                local manifest =
+                    vim.json.decode(run({ "curl", "-fsSL", "https://releases.herdr.dev/core/latest.json" }))
+                if manifest.version ~= want.core then
+                    die("Core " .. want.core .. " is not in the current release manifest")
+                end
+                targets = manifest.targets
+            end
+            known = targets[p] or die("Core release does not support " .. p)
         end
-        lock.herdr[p] = { url = url, sha256 = sha }
+        lock.core[p] = known
     end
-    io.write(("herdr  %-12s %d platforms\n"):format(hv, #want.platforms))
+    io.write(("core   %-12s %d platforms\n"):format(want.core, #want.platforms))
 
     -- Neovim publishes no checksums for these assets: record them on first fetch.
-    local old = read_json(lock_path) or {}
     local nv = want.neovim
     for _, p in ipairs(want.platforms) do
         local asset = NVIM_ASSET[p] or die("unknown platform " .. p)
@@ -179,7 +184,7 @@ local function verified(path, sha)
     return vim.uv.fs_stat(path) and sha256_file(path) == sha
 end
 
---- The locked release of `kind` ("neovim" or "herdr") for this platform.
+--- The locked release of `kind` for this platform.
 local function locked(kind)
     local l = lock_or_die()[kind] or die("no " .. kind .. " in the lock; run `make deps-update`")
     local entry = l[platform()] or die(kind .. " " .. tostring(l.version) .. " not locked for " .. platform())
@@ -208,18 +213,21 @@ local function install_nvim()
     io.write(vim.fn.glob(bin_glob) .. "\n")
 end
 
-local function install_herdr()
-    local v, entry = locked("herdr")
-    local bin = dir .. "/herdr/" .. v .. "/herdr"
-    if not verified(bin, entry.sha256) then
-        download(entry.url, bin)
-        if not verified(bin, entry.sha256) then
+local function install_core()
+    local v, entry = locked("core")
+    local base = dir .. "/core/" .. v .. "/" .. platform()
+    local archive = base .. "/release.tgz"
+    local bin = base .. "/hc"
+    if not verified(archive, entry.sha256) then
+        vim.fn.delete(base, "rf")
+        download(entry.url, archive)
+        if not verified(archive, entry.sha256) then
             die("checksum mismatch for " .. entry.url)
         end
-        vim.uv.fs_chmod(bin, tonumber("755", 8))
-        if vim.fn.has("mac") == 1 then
-            vim.system({ "xattr", "-d", "com.apple.quarantine", bin }):wait()
-        end
+    end
+    if vim.fn.executable(bin) ~= 1 then
+        run({ "tar", "-xzf", archive, "-C", base, "herdr-core" })
+        assert(vim.uv.fs_symlink(base .. "/herdr-core", bin))
     end
     io.write(bin .. "\n")
 end
@@ -231,8 +239,8 @@ elseif cmd == "install" then
     install_plugins()
 elseif cmd == "install-nvim" then
     install_nvim()
-elseif cmd == "install-herdr" then
-    install_herdr()
+elseif cmd == "install-core" then
+    install_core()
 else
-    die("usage: nvim -l tests/deps.lua <update|install|install-nvim|install-herdr>")
+    die("usage: nvim -l tests/deps.lua <update|install|install-nvim|install-core>")
 end

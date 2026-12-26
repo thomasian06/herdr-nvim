@@ -1,14 +1,6 @@
--- Herdr panes as Neovim :terminal buffers (via `herdr terminal attach`).
-
 local state = require("herdr.state")
-local transport = require("herdr.transport")
-
-local M = {}
-
----@type table<string, integer> terminal_id -> bufnr
-M.buffers = {}
-
-local ATTACH_CONFLICT = "already has an attached client"
+local core = require("herdr.core")
+local M = { buffers = {}, last_terminal = {} }
 
 local function is_live(buf)
     if not (buf and vim.api.nvim_buf_is_valid(buf)) then
@@ -18,60 +10,7 @@ local function is_live(buf)
     return chan and chan > 0 and vim.fn.jobwait({ chan }, 0)[1] == -1
 end
 
-local DETACH_KEYS = "\2q" -- Ctrl-B q: herdr's own detach sequence
-
---- Detach cleanly instead of just killing the attach process.
----
---- Used on exit. Buffer deletion (:bd!) kills the job before any autocmd
---- runs; that path is covered by the cleanup from transport.attach_cmd.
----@param buf integer
----@param timeout_ms? integer
-function M.detach(buf, timeout_ms)
-    if not is_live(buf) then
-        return
-    end
-    local chan = vim.bo[buf].channel
-    pcall(vim.fn.chansend, chan, DETACH_KEYS)
-    local exited = vim.wait(timeout_ms or 1500, function()
-        return vim.fn.jobwait({ chan }, 0)[1] ~= -1
-    end, 20)
-    if not exited then
-        pcall(vim.fn.jobstop, chan)
-    end
-end
-
-function M.detach_all()
-    for _, buf in pairs(M.buffers) do
-        M.detach(buf, 1000)
-    end
-end
-
---- Detach and remove every herdr terminal buffer (e.g. when switching servers).
-function M.close_all()
-    if package.loaded["herdr.history"] then
-        require("herdr.history").forget_all()
-    end
-    M.detach_all()
-    for terminal_id, buf in pairs(M.buffers) do
-        M.buffers[terminal_id] = nil
-        if vim.api.nvim_buf_is_valid(buf) then
-            M.remove_buffer(buf)
-        end
-    end
-end
-
---- Buffers currently attached, keyed by pane_id.
-function M.attached_panes()
-    local out = {}
-    for terminal_id, buf in pairs(M.buffers) do
-        if is_live(buf) then
-            out[vim.b[buf].herdr_pane_id or terminal_id] = buf
-        end
-    end
-    return out
-end
-
---- Pick or create the window to show a pane in.
+--- Pick or create a Neovim window to show the terminal in.
 ---@param how "current"|"vsplit"|"split"|"tab"
 local function target_window(how)
     if how == "tab" then
@@ -95,8 +34,7 @@ local function target_window(how)
                 end
             end
             if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "herdr" then
-                vim.cmd("rightbelow vsplit")
-                win = vim.api.nvim_get_current_win()
+                win = require("herdr.tree").open_editor(win)
                 how = "current"
             end
         end
@@ -111,7 +49,6 @@ local function target_window(how)
 end
 
 local config = require("herdr.config")
-local cached_style ---@type table? resolved once; winbar() runs on every redraw
 
 --- Buffer-local terminal keys: double <Esc> leaves terminal mode (a single
 --- <Esc> is still sent to the agent immediately), like snacks.nvim terminals.
@@ -136,32 +73,66 @@ function M.navigate(dir)
     vim.cmd("wincmd " .. n.wincmd)
 end
 
--- Keys ---------------------------------------------------------------------------
---
--- `herdr terminal attach` repaints the pane's screen in place, so the terminal
--- buffer only ever holds one screen. Scrolling up (or searching) opens a local,
--- cached copy of the pane's history instead (see herdr.history), where
--- everything is native Neovim. All keys come from `terminal.keys`.
-
-local function wheel_lines()
-    return tonumber((vim.o.mousescroll or ""):match("ver:(%d+)")) or 3
+local function trim_url_punctuation(url)
+    while url:match("[.,;:!?]$") do
+        url = url:sub(1, -2)
+    end
+    local closing = { [")"] = "(", ["]"] = "[", ["}"] = "{" }
+    while true do
+        local opener = closing[url:sub(-1)]
+        if not opener then
+            break
+        end
+        local opens, closes = 0, 0
+        for i = 1, #url do
+            local char = url:sub(i, i)
+            if char == opener then
+                opens = opens + 1
+            elseif char == url:sub(-1) then
+                closes = closes + 1
+            end
+        end
+        if closes <= opens then
+            break
+        end
+        url = url:sub(1, -2)
+    end
+    return url
 end
 
---- Actions available to `terminal.keys` (and `compose` to history.keys).
+--- Open the http(s) URL under the cursor in the system's default browser.
+function M.open_link()
+    local buf = vim.api.nvim_get_current_buf()
+    local cursor = vim.api.nvim_win_get_cursor(0)
+    local row, col = cursor[1], cursor[2]
+    local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
+    local url
+    local offset = 1
+    while true do
+        local start, finish = line:find("https?://[^%s<>\"']+", offset)
+        if not start then
+            break
+        end
+        if col + 1 >= start and col + 1 <= finish then
+            url = trim_url_punctuation(line:sub(start, finish))
+            break
+        end
+        offset = finish + 1
+    end
+    if not url or not url:match("^https?://[^/%?#]+") then
+        return vim.notify("herdr: no http(s) URL under cursor", vim.log.levels.WARN)
+    end
+    local ok, cmd, err = pcall(vim.ui.open, url)
+    if not ok then
+        return vim.notify("herdr: could not open URL: " .. tostring(cmd), vim.log.levels.WARN)
+    end
+    if not cmd and err then
+        vim.notify("herdr: could not open URL: " .. tostring(err), vim.log.levels.WARN)
+    end
+end
+
+--- Actions available to `terminal.keys`.
 function M.actions()
-    local history = function(keys)
-        return function()
-            require("herdr.history").open(vim.v.count > 0 and (vim.v.count .. keys) or keys)
-        end
-    end
-    local function search(key)
-        return function()
-            require("herdr.history").open("")
-            vim.schedule(function()
-                vim.api.nvim_feedkeys(key, "n", false)
-            end)
-        end
-    end
     local function nav(dir)
         return {
             mode = "t",
@@ -183,86 +154,58 @@ function M.actions()
         nav_down = nav("down"),
         nav_up = nav("up"),
         nav_right = nav("right"),
-        history_wheel = {
-            -- Normal mode only: in terminal mode Neovim gives the wheel to apps
-            -- that use the mouse (vim, htop, full-screen agents) and otherwise
-            -- leaves terminal mode and scrolls, which lands here.
-            mode = "n",
-            desc = "Herdr history (scroll up)",
-            fn = function()
-                require("herdr.history").open(wheel_lines() .. "<C-y>")
-            end,
-        },
-        history_half_page = { desc = "Herdr history (half page up)", fn = history("<C-u>") },
-        history_page = { desc = "Herdr history (page up)", fn = history("<C-b>") },
-        history_line = { desc = "Herdr history (line up)", fn = history("<C-y>") },
-        history_up = { desc = "Herdr history (up)", fn = history("k") },
-        history_top = { desc = "Herdr history (top)", fn = history("gg") },
-        history_search = { desc = "Search herdr history", fn = search("/") },
-        history_search_back = { desc = "Search herdr history backwards", fn = search("?") },
+        history_wheel = { desc = "Scroll up", fn = "<ScrollWheelUp>" },
+        history_half_page = { desc = "Scroll half a page up", fn = "<C-u>" },
+        history_page = { desc = "Scroll a page up", fn = "<C-b>" },
+        history_line = { desc = "Scroll one line up", fn = "<C-y>" },
+        history_up = { desc = "Move up", fn = "k" },
+        history_top = { desc = "Go to scrollback start", fn = "gg" },
+        history_search = { desc = "Search terminal", fn = "/" },
+        history_search_back = { desc = "Search terminal backwards", fn = "?" },
         compose = {
             desc = "Compose agent input",
             fn = function()
                 require("herdr.compose").open()
             end,
         },
+        open_link = {
+            desc = "Open URL under cursor",
+            fn = M.open_link,
+        },
     }
 end
 
 local function setup_keys(buf)
-    local actions = M.actions()
-    if not config.options.history.enabled then
-        for name in pairs(actions) do
-            if name:match("^history_") then
-                actions[name].fn = function() end -- history off: keys do nothing
-            end
-        end
-    end
-    require("herdr.keys").apply(buf, config.options.terminal.keys, actions)
+    require("herdr.keys").apply(buf, config.options.terminal.keys, M.actions())
 end
 
---- Winbar for herdr terminal windows: status, agent, name, space.
+function M.attached()
+    local out = {}
+    for address, buf in pairs(M.buffers) do
+        if is_live(buf) then
+            out[address] = buf
+        end
+    end
+    return out
+end
+
 function M.winbar()
     local win = vim.g.statusline_winid or vim.api.nvim_get_current_win()
     local buf = vim.api.nvim_win_get_buf(win)
-    local pane = state.pane(vim.b[buf].herdr_pane_id or "")
-    if not pane then
-        return " " .. (vim.b[buf].herdr_pane_id or "herdr")
+    local address = vim.b[buf].herdr_address
+    local t = state.terminal(address)
+    local st, word = state.status(t or {})
+    local function esc(s)
+        return s:gsub("%%", "%%%%")
     end
-    cached_style = cached_style or require("herdr.style").get()
-    local style = cached_style
-    local status = state.pane_status(pane)
-    local st = state.status(status)
-    local agent = pane.display_agent or pane.agent
-    local ws = state.workspace(pane.workspace_id)
-    local tab = state.tab(pane.tab_id)
-    local name = state.pane_label(pane)
-    if tab and tab.label and not tab.label:match("^%d+$") and #state.tab_panes(tab.tab_id) == 1 then
-        name = tab.label
-    end
-    local esc = function(t)
-        return (t or ""):gsub("%%", "%%%%")
-    end
-    local parts = {
-        "%#" .. st.hl .. "# " .. st.icon .. " %*",
-        "%#"
-            .. (agent and "HerdrAgentIcon" or "HerdrShellIcon")
-            .. "#"
-            .. (agent and style.icons.agent or style.icons.shell)
-            .. "%*",
-        "%#HerdrFocused#" .. esc(name) .. "%*",
-    }
-    if agent then
-        parts[#parts + 1] = "%#HerdrMuted#  " .. esc(agent) .. "%*"
-    end
-    if status ~= "unknown" then
-        parts[#parts + 1] = "%#" .. st.hl .. "#  " .. status .. "%*"
-    end
-    if vim.b[buf].herdr_history then
-        parts[#parts + 1] = "%#HerdrAttached#  󰋚 history  (i: live)%*"
-    end
-    parts[#parts + 1] = "%=%#HerdrMuted#" .. esc(ws and ws.label or pane.workspace_id) .. " %*"
-    return table.concat(parts)
+    return "%#"
+        .. st.hl
+        .. "# "
+        .. st.icon
+        .. " %*"
+        .. esc(t and state.label(t) or address or "Herdr")
+        .. (word and ("  " .. esc(word)) or "")
+        .. (t and ("%=%#HerdrMuted#" .. esc(state.machine(address) .. " / " .. state.project(t)) .. " %*") or "")
 end
 
 --- Per-window decorations for a herdr terminal window.
@@ -290,15 +233,19 @@ function M.decorate(win)
     end
 end
 
---- Keep a herdr terminal or history window inside its buffer: Vim lets <C-e>
---- and the mouse wheel scroll the last line up to the top, leaving blank rows.
+-- Leave a little breathing room, without letting the last line reach the top.
+local overscroll_rows = 8
+
+--- Limit blank space below a Herdr terminal's final line.
 function M.clamp_scroll(win)
     local buf = vim.api.nvim_win_get_buf(win)
-    if not (vim.b[buf].herdr_terminal_id or vim.b[buf].herdr_history) then
+    if not vim.b[buf].herdr_address then
         return
     end
     local info = vim.fn.getwininfo(win)[1] -- height: text rows, without the winbar
-    local last_top = math.max(1, vim.api.nvim_buf_line_count(buf) - info.height + 1)
+    local last_line = vim.api.nvim_buf_line_count(buf)
+    local padding = math.min(overscroll_rows, info.height - 1)
+    local last_top = math.max(1, last_line - info.height + 1 + padding)
     if info.topline > last_top then
         vim.api.nvim_win_call(win, function()
             vim.fn.winrestview({ topline = last_top })
@@ -306,469 +253,239 @@ function M.clamp_scroll(win)
     end
 end
 
---- Buffer name: unique per pane, and ending in a readable label so tab and
---- buffer lines (which show the last path component) say which agent it is.
-local function buf_name(pane)
-    local label = state.pane_label(pane)
-    local tab = state.tab(pane.tab_id)
-    if tab and tab.label and not tab.label:match("^%d+$") and #state.tab_panes(tab.tab_id) <= 1 then
-        label = tab.label
-    end
-    label = label:gsub("[/\\]", "-")
-    return string.format("herdr://%s/%s/%s", transport.describe(), pane.pane_id, label)
+local function fire(pattern, buf, address)
+    vim.api.nvim_exec_autocmds("User", { pattern = pattern, data = { buf = buf, address = address } })
 end
 
-local function start(buf, pane, takeover)
-    local terminal_id = pane.terminal_id
-    local cmd, cleanup, env = transport.attach_cmd(terminal_id, takeover)
-    -- Start the job in a window showing the buffer, so TermOpen (Neovim's
-    -- terminal defaults: no 'list', numbers or sign column; and the user's own)
-    -- applies to that window rather than a temporary one.
-    local shown = vim.fn.win_findbuf(buf)[1]
-    local call = shown and function(fn)
-        vim.api.nvim_win_call(shown, fn)
-    end or function(fn)
-        vim.api.nvim_buf_call(buf, fn)
+local function close_attach(address, buf)
+    if M.buffers[address] ~= buf or not vim.api.nvim_buf_is_valid(buf) then
+        return
     end
-    call(function()
-        M.termopen(cmd, {
-            env = env,
-            on_exit = function(_, code)
-                vim.schedule(function()
-                    cleanup()
-                    vim.api.nvim_exec_autocmds(
-                        "User",
-                        { pattern = "HerdrDetach", data = { buf = buf, pane_id = pane.pane_id } }
-                    )
-                    if not vim.api.nvim_buf_is_valid(buf) then
-                        return
-                    end
-                    local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
-                    if code ~= 0 and text:find(ATTACH_CONFLICT, 1, true) then
-                        M.offer_takeover(buf, pane)
-                    end
-                end)
-            end,
-        })
-    end)
-    -- Set after jobstart: `term = true` renames the buffer to term://...
-    M.buffers[terminal_id] = buf
-    vim.b[buf].herdr_pane_id = pane.pane_id
-    vim.b[buf].herdr_terminal_id = terminal_id
-    pcall(vim.api.nvim_buf_set_name, buf, buf_name(pane))
-    vim.bo[buf].buflisted = true
-    setup_keys(buf)
-    vim.api.nvim_exec_autocmds("User", { pattern = "HerdrAttach", data = { buf = buf, pane_id = pane.pane_id } })
-    -- Opening a finished agent's terminal counts as seeing it.
-    vim.schedule(function()
-        M.mark_watched_seen()
-    end)
+    if vim.api.nvim_get_current_buf() == buf then
+        vim.cmd.stopinsert()
+    end
+    vim.api.nvim_buf_delete(buf, { force = true })
 end
 
---- Replace a dead/conflicting terminal buffer with a fresh (takeover) attach.
-function M.offer_takeover(buf, pane)
-    vim.ui.select({ "Take over", "Cancel" }, {
-        prompt = pane.pane_id .. " is attached elsewhere (another `herdr terminal attach`).",
-    }, function(choice)
-        if choice ~= "Take over" or not vim.api.nvim_buf_is_valid(buf) then
-            return
+function M.detach(address)
+    local buf = address and M.buffers[address]
+    if not buf then
+        return vim.notify("Herdr: no attached buffer to detach", vim.log.levels.WARN)
+    end
+    close_attach(address, buf)
+end
+
+local function start(win, address, old)
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.bo[buf].bufhidden = "hide"
+    if old and vim.api.nvim_buf_is_valid(old) then
+        for _, shown in ipairs(vim.fn.win_findbuf(old)) do
+            vim.api.nvim_win_set_buf(shown, buf)
         end
-        local fresh = vim.api.nvim_create_buf(true, false)
-        for _, win in ipairs(vim.fn.win_findbuf(buf)) do
-            vim.api.nvim_win_set_buf(win, fresh)
-        end
+        vim.api.nvim_buf_delete(old, { force = true })
+    end
+    vim.api.nvim_win_set_buf(win, buf)
+    local history = config.options.history
+    local limit = math.min(100000, math.max(0, history.limit))
+    local job = vim.api.nvim_win_call(win, function()
+        vim.bo[buf].scrollback = math.max(1, limit)
+        return vim.fn.jobstart(
+            core.command("attach", "--history", tostring(history.enabled and limit or 0), "--", address),
+            {
+                term = true,
+                on_exit = function(_, code)
+                    vim.schedule(function()
+                        fire("HerdrDetach", buf, address)
+                        if M.buffers[address] ~= buf then
+                            return
+                        end
+                        if code == 0 then
+                            return close_attach(address, buf)
+                        end
+                        -- A nonzero exit can be the program's exit code or a lost
+                        -- connection. Keep failed attaches available for reconnect
+                        -- unless Core confirms that their program has finished.
+                        require("herdr.api").request("terminal.get", { terminal = address }, function(err, t)
+                            if not err and t.state == "finished" then
+                                close_attach(address, buf)
+                            end
+                        end)
+                    end)
+                end,
+            }
+        )
+    end)
+    if job <= 0 then
         vim.api.nvim_buf_delete(buf, { force = true })
-        start(fresh, pane, true)
-        vim.schedule(function()
-            if vim.api.nvim_get_current_buf() == fresh then
-                vim.cmd("startinsert")
+        return vim.notify("Herdr: could not run hc attach", vim.log.levels.ERROR)
+    end
+    M.buffers[address] = buf
+    vim.b[buf].herdr_address = address
+    pcall(vim.api.nvim_buf_set_name, buf, "herdr://terminal/" .. address)
+    vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
+        buffer = buf,
+        once = true,
+        callback = function()
+            if M.buffers[address] == buf then
+                M.buffers[address] = nil
             end
-        end)
-    end)
+            -- Stopping this job terminates the attach client, never the Core
+            -- terminal. No simulated input or remote kill on buffer deletion.
+            if is_live(buf) then
+                pcall(vim.fn.jobstop, job)
+            end
+        end,
+    })
+    setup_keys(buf)
+    fire("HerdrAttach", buf, address)
+    return buf
 end
 
---- Open a Herdr pane in a Neovim terminal (reusing a live attach if present).
----@param pane string|table pane id, or a pane object (e.g. freshly created)
----@param opts? { how?: "current"|"vsplit"|"split"|"tab", takeover?: boolean, enter?: boolean }
-function M.open(pane, opts)
+local nvim_focused = true
+
+local function mark_visible_seen()
+    if not nvim_focused then
+        return
+    end
+    local buf = vim.api.nvim_get_current_buf()
+    local address = vim.b[buf].herdr_address
+    if address and M.buffers[address] == buf and is_live(buf) then
+        state.mark_seen(address)
+    end
+end
+
+function M.open(address, opts)
     opts = opts or {}
-    if type(pane) == "string" then
-        local id = pane
-        pane = state.pane(id)
-        if not pane then
-            return vim.notify("herdr: unknown pane " .. id, vim.log.levels.WARN)
-        end
-    end
-    local existing = M.buffers[pane.terminal_id]
     local win = target_window(opts.how or "current")
-    if is_live(existing) and not opts.takeover then
-        vim.api.nvim_win_set_buf(win, existing)
-    else
-        local buf = vim.api.nvim_create_buf(true, false)
-        vim.api.nvim_win_set_buf(win, buf)
-        if existing and vim.api.nvim_buf_is_valid(existing) then
-            pcall(vim.api.nvim_buf_delete, existing, { force = true })
-        end
-        start(buf, pane, opts.takeover)
+    local old = M.buffers[address]
+    if is_live(old) then
+        vim.api.nvim_win_set_buf(win, old)
+    elseif not start(win, address, old) then
+        return
     end
+    M.last_terminal[vim.api.nvim_get_current_tabpage()] = address
     M.decorate(win)
-    if opts.enter ~= false then
+    vim.schedule(mark_visible_seen)
+    if opts.enter ~= false and config.options.terminal.auto_insert then
         vim.cmd("startinsert")
     end
     return win
 end
 
---- Open several panes tiled in a new tab (a grid of roughly square cells).
----@param panes table[] pane objects
-function M.open_many(panes)
-    if #panes == 0 then
-        return vim.notify("herdr: nothing to open", vim.log.levels.INFO)
-    end
-    if #panes == 1 then
-        return M.open(panes[1], { how = "tab" })
+-- Multiple attaches are a Neovim-only layout and never change any Core state.
+function M.open_many(addresses)
+    if #addresses == 0 then
+        return
     end
     vim.cmd("tabnew")
+    local first = vim.api.nvim_get_current_win()
     local scratch = vim.api.nvim_get_current_buf()
-    local cols = math.ceil(math.sqrt(#panes))
-    local rows = math.ceil(#panes / cols)
-    -- Build the columns, then split each column into rows.
-    local columns = { vim.api.nvim_get_current_win() }
-    for _ = 2, cols do
-        vim.api.nvim_set_current_win(columns[#columns])
-        vim.cmd("rightbelow vsplit")
-        columns[#columns + 1] = vim.api.nvim_get_current_win()
-    end
-    local cells = {}
-    for c, col_win in ipairs(columns) do
-        local in_col = math.min(rows, #panes - (c - 1) * rows)
-        vim.api.nvim_set_current_win(col_win)
-        cells[#cells + 1] = col_win
-        for _ = 2, in_col do
-            vim.cmd("rightbelow split")
-            cells[#cells + 1] = vim.api.nvim_get_current_win()
+    local height = math.ceil(math.sqrt(#addresses))
+    local column = first
+    for i, address in ipairs(addresses) do
+        if i > 1 then
+            if (i - 1) % height == 0 then
+                vim.api.nvim_set_current_win(column)
+                vim.cmd("rightbelow vsplit")
+                column = vim.api.nvim_get_current_win()
+            else
+                vim.cmd("rightbelow split")
+            end
         end
+        M.open(address, { enter = false })
     end
     vim.cmd("wincmd =")
-    for i, pane in ipairs(panes) do
-        if cells[i] then
-            vim.api.nvim_set_current_win(cells[i])
-            M.open(pane, { how = "current", enter = false })
-        end
-    end
-    vim.api.nvim_set_current_win(cells[1])
-    -- Drop the empty buffer :tabnew created, now that terminals replaced it.
-    if
-        vim.api.nvim_buf_is_valid(scratch)
-        and vim.api.nvim_buf_get_name(scratch) == ""
-        and not vim.bo[scratch].modified
-        and #vim.fn.win_findbuf(scratch) == 0
-    then
-        pcall(vim.api.nvim_buf_delete, scratch, {})
+    vim.api.nvim_set_current_win(first)
+    if vim.api.nvim_buf_is_valid(scratch) and #vim.fn.win_findbuf(scratch) == 0 then
+        vim.api.nvim_buf_delete(scratch, {})
     end
     if config.options.terminal.auto_insert then
         vim.cmd("startinsert")
     end
 end
 
---- Start a terminal job in the current buffer.
-function M.termopen(cmd, opts)
-    return vim.fn.jobstart(cmd, vim.tbl_extend("force", opts, { term = true }))
-end
-
--- herdr:// buffers --------------------------------------------------------------
---
--- Opening a buffer named herdr://<host or local>:<session>/<pane_id>[/<label>]
--- attaches that pane into it, connecting first if needed. This makes Harpoon,
--- :edit, sessions and buffer pickers work with herdr terminals.
-
---- Parse a herdr:// buffer name. Returns connection, pane_id.
-function M.parse_name(name)
-    local where_session, pane_id = name:match("^herdr://([^/]+)/([^/]+)")
-    if not pane_id then
-        return nil
-    end
-    local where, session = where_session:match("^(.*):([^:]+)$")
-    if not where then
-        return nil
-    end
-    return { remote = where ~= "local" and where or nil, session = session }, pane_id
-end
-
-local function attach_into(buf, pane_id)
-    if not vim.api.nvim_buf_is_valid(buf) then
-        return
-    end
-    local pane = state.pane(pane_id)
-    if not pane then
-        return vim.notify("herdr: " .. pane_id .. " no longer exists on this server", vim.log.levels.WARN)
-    end
-    local existing = M.buffers[pane.terminal_id]
-    if existing and existing ~= buf and is_live(existing) then
-        -- Already open (e.g. under a newer name): show that buffer instead.
-        for _, win in ipairs(vim.fn.win_findbuf(buf)) do
-            vim.api.nvim_win_set_buf(win, existing)
+function M.reattach_visible()
+    -- An attach client can remain alive with a stale screen after an SSH drop.
+    -- Explicit reconnect replaces visible clients once Core sees the terminal.
+    local retry = {}
+    for address, buf in pairs(M.buffers) do
+        if #vim.fn.win_findbuf(buf) > 0 then
+            retry[address] = buf
         end
-        pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    end
+    if not next(retry) then
         return
     end
-    start(buf, pane)
-    for _, win in ipairs(vim.fn.win_findbuf(buf)) do
-        M.decorate(win)
-    end
-    if vim.api.nvim_get_current_buf() == buf then
-        vim.cmd("startinsert")
-    end
-end
-
---- BufReadCmd for herdr:// buffers.
-function M.read_cmd(buf, name)
-    if vim.b[buf].herdr_terminal_id then
-        return -- already a live terminal (e.g. :edit on it)
-    end
-    local conn, pane_id = M.parse_name(name)
-    if not conn then
-        return
-    end
-    vim.bo[buf].modified = false
-    vim.schedule(function()
-        local connection = require("herdr.connection")
-        local function go()
-            state.when_snapshot(function(snap)
-                if snap then
-                    attach_into(buf, pane_id)
+    local off
+    local function resume()
+        for address, buf in pairs(retry) do
+            local win = vim.api.nvim_buf_is_valid(buf) and vim.fn.win_findbuf(buf)[1]
+            if not win or M.buffers[address] ~= buf then
+                retry[address] = nil
+            elseif state.terminal(address) then
+                retry[address] = nil
+                if start(win, address, buf) then
+                    M.decorate(win)
                 end
-            end)
-        end
-        if connection.same(conn, connection.active) then
-            return go()
-        end
-        local function switch()
-            -- Use the matching profile (name, projects_dir) when there is one.
-            connection.list(function(list)
-                local target = conn
-                for _, c in ipairs(list) do
-                    if connection.same(c, conn) then
-                        target = c
-                        break
-                    end
-                end
-                connection.switch(target)
-                go()
-            end)
-        end
-        if not connection.active then
-            return switch()
-        end
-        vim.ui.select({ "Switch", "Cancel" }, {
-            prompt = "herdr: " .. name .. " is on " .. connection.label(conn) .. "; switch from " .. connection.label(
-                connection.active
-            ) .. "? (closes open terminals)",
-        }, function(choice)
-            if choice == "Switch" then
-                switch()
             end
-        end)
-    end)
-end
-
---- After a dropped connection comes back: replace terminal buffers whose
---- attach died with it by fresh attaches, in the same windows.
-function M.reattach_dead()
-    for terminal_id, buf in pairs(M.buffers) do
-        local pane = vim.api.nvim_buf_is_valid(buf) and state.pane(vim.b[buf].herdr_pane_id or "")
-        if pane and not is_live(buf) then
-            local fresh = vim.api.nvim_create_buf(true, false)
-            local wins = vim.fn.win_findbuf(buf)
-            for _, win in ipairs(wins) do
-                vim.api.nvim_win_set_buf(win, fresh)
-            end
-            M.buffers[terminal_id] = nil
-            pcall(vim.api.nvim_buf_delete, buf, { force = true })
-            start(fresh, pane)
-            for _, win in ipairs(wins) do
-                M.decorate(win)
-            end
+        end
+        if not next(retry) then
+            off()
         end
     end
+    off = state.on_change(resume)
+    vim.defer_fn(off, 30000)
+    resume()
 end
 
-vim.api.nvim_create_autocmd("User", {
-    group = vim.api.nvim_create_augroup("herdr_terminal_reattach", { clear = true }),
-    pattern = "HerdrReconnected",
-    callback = function()
-        -- Wait for the fresh snapshot (panes may have changed while away).
-        local off
-        off = state.on_change(function(snap)
-            if snap then
-                off()
-                vim.schedule(M.reattach_dead)
-            end
-        end)
+state.on_change(function()
+    -- A turn can finish while its terminal is already focused.
+    vim.schedule(mark_visible_seen)
+end)
+
+local group = vim.api.nvim_create_augroup("herdr_terminal", { clear = true })
+vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter", "FocusGained", "FocusLost" }, {
+    group = group,
+    callback = function(ev)
+        if ev.event == "FocusLost" then
+            nvim_focused = false
+            return
+        end
+        if ev.event == "FocusGained" then
+            nvim_focused = true
+        end
+        vim.schedule(mark_visible_seen)
     end,
 })
-
---- Remove a buffer without closing the windows showing it.
-function M.remove_buffer(buf)
-    if package.loaded["snacks"] and Snacks and Snacks.bufdelete then
-        return Snacks.bufdelete({ buf = buf, force = true })
-    end
-    for _, w in ipairs(vim.fn.win_findbuf(buf)) do
-        vim.api.nvim_win_call(w, function()
-            local alt = vim.fn.bufnr("#")
-            if alt > 0 and alt ~= buf and vim.api.nvim_buf_is_valid(alt) and vim.bo[alt].buflisted then
-                vim.api.nvim_win_set_buf(w, alt)
-            else
-                vim.api.nvim_win_set_buf(w, vim.api.nvim_create_buf(true, false))
-            end
-        end)
-    end
-    pcall(vim.api.nvim_buf_delete, buf, { force = true })
-end
-
---- Close terminal buffers whose herdr pane no longer exists (closed from the
---- tree, from herdr, or by its process exiting).
-function M.prune()
-    if not state.snapshot then
-        return
-    end
-    for terminal_id, buf in pairs(M.buffers) do
-        if not vim.api.nvim_buf_is_valid(buf) then
-            M.buffers[terminal_id] = nil
-        else
-            local pane = state.pane(vim.b[buf].herdr_pane_id or "")
-            if not pane and not is_live(buf) then
-                M.buffers[terminal_id] = nil
-                M.remove_buffer(buf)
-            elseif pane then
-                -- Keep the buffer name in sync with renames (and with new panes
-                -- whose tab label was not known yet when they were opened).
-                local name = buf_name(pane)
-                if vim.api.nvim_buf_get_name(buf) ~= name then
-                    pcall(vim.api.nvim_buf_set_name, buf, name)
-                end
-            end
-        end
-    end
-end
-
-state.on_change(function()
-    vim.schedule(function()
-        M.prune()
-        -- Statuses changed: repaint winbars.
-        if config.options.terminal.winbar then
-            pcall(vim.api.nvim_command, "redrawstatus!")
-        end
-    end)
-end)
-
-local nvim_focused = true
-
---- Mark the pane in the current window seen if Neovim has focus (Herdr does
---- the same for the tab you are looking at).
-local function mark_watched_seen()
-    if not nvim_focused then
-        return
-    end
-    local id = vim.b[vim.api.nvim_get_current_buf()].herdr_pane_id
-    if id then
-        state.mark_seen(id)
-    end
-end
-M.mark_watched_seen = mark_watched_seen
-
-state.on_change(function()
-    -- An agent may have just finished while you watch it.
-    vim.schedule(mark_watched_seen)
-end)
-
-local term_group = vim.api.nvim_create_augroup("herdr_terminal_ui", { clear = true })
-
--- The herdr terminal used most recently, per tabpage (a pane, not a window:
--- windows get reused, e.g. :vsplit then :enew). Used by compose.
-M.last_pane = {} ---@type table<integer, string>
-local function remember_pane()
-    local id = vim.b.herdr_pane_id
-    if id and not vim.b.herdr_compose_from then
-        M.last_pane[vim.api.nvim_get_current_tabpage()] = id
-    end
-end
-vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, { group = term_group, callback = remember_pane })
-vim.api.nvim_create_autocmd("WinScrolled", {
-    group = term_group,
+vim.api.nvim_create_autocmd({ "BufWinEnter", "WinEnter" }, {
+    group = group,
     callback = function()
+        local buf = vim.api.nvim_get_current_buf()
+        local address = vim.b[buf].herdr_address
+        if not address then
+            return
+        end
+        M.decorate(vim.api.nvim_get_current_win())
+        if is_live(buf) then
+            M.last_terminal[vim.api.nvim_get_current_tabpage()] = address
+            if config.options.terminal.auto_insert then
+                vim.cmd("startinsert")
+            end
+        end
+    end,
+})
+vim.api.nvim_create_autocmd("WinScrolled", {
+    group = group,
+    callback = function()
+        local current = vim.api.nvim_get_current_win()
+        local typing = vim.api.nvim_get_mode().mode == "t"
+        -- WinScrolled can include windows under the mouse that aren't focused.
         for id in pairs(vim.v.event) do
-            local win = tonumber(id) -- keys are window ids, plus "all"
-            if win and vim.api.nvim_win_is_valid(win) then
+            local win = tonumber(id)
+            if win and (win ~= current or not typing) and vim.api.nvim_win_is_valid(win) then
                 M.clamp_scroll(win)
             end
         end
-    end,
-})
-vim.api.nvim_create_autocmd("User", {
-    group = term_group,
-    pattern = "HerdrAttach",
-    callback = function()
-        vim.schedule(remember_pane) -- the buffer is tagged only once attached
-    end,
-})
-vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, {
-    group = term_group,
-    pattern = { "herdr://*", "herdr-history://*" },
-    callback = function()
-        vim.schedule(mark_watched_seen)
-    end,
-})
-vim.api.nvim_create_autocmd("FocusGained", {
-    group = term_group,
-    callback = function()
-        nvim_focused = true
-        vim.schedule(mark_watched_seen)
-    end,
-})
-vim.api.nvim_create_autocmd("FocusLost", {
-    group = term_group,
-    callback = function()
-        nvim_focused = false
-    end,
-})
-vim.api.nvim_create_autocmd("BufWinEnter", {
-    group = term_group,
-    pattern = { "herdr://*", "herdr-history://*" },
-    callback = function(ev)
-        if vim.b[ev.buf].herdr_terminal_id or vim.b[ev.buf].herdr_history then
-            M.decorate(vim.api.nvim_get_current_win())
-        end
-    end,
-})
-vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, {
-    group = term_group,
-    pattern = "herdr://*",
-    callback = function(ev)
-        if config.options.terminal.auto_insert and vim.b[ev.buf].herdr_terminal_id and is_live(ev.buf) then
-            vim.schedule(function()
-                if vim.api.nvim_get_current_buf() == ev.buf and vim.fn.mode() ~= "t" then
-                    vim.cmd("startinsert")
-                end
-            end)
-        end
-    end,
-})
-vim.api.nvim_create_autocmd("BufWipeout", {
-    group = term_group,
-    pattern = "herdr://*",
-    callback = function(ev)
-        local id = vim.b[ev.buf].herdr_pane_id
-        if id and package.loaded["herdr.history"] then
-            require("herdr.history").forget(id)
-        end
-    end,
-})
-vim.api.nvim_create_autocmd("User", {
-    group = vim.api.nvim_create_augroup("herdr_terminal", { clear = true }),
-    pattern = "HerdrDetach",
-    callback = function()
-        -- The pane may have just been closed; re-check against a fresh snapshot.
-        state.refresh()
     end,
 })
 
