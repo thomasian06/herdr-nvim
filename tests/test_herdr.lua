@@ -519,6 +519,9 @@ end
 
 T["terminal scrolling allows eight blank rows past the end, but no more"] = function()
     local t = server.cli("run", "--bg", "--json", "--", "sh", "-c", "seq 80; echo bottom-probe; exec sleep 60")
+    -- Create both splits before attaching so starting the mouse test does not
+    -- race a PTY resize and repaint in the terminal being scrolled.
+    child.cmd("vertical new")
     child.cmd("Herdr attach " .. t.address)
     wait_screen("bottom-probe")
     child.type_keys("G", "z", "b")
@@ -535,14 +538,18 @@ T["terminal scrolling allows eight blank rows past the end, but no more"] = func
         vim.g.probe_win = vim.api.nvim_get_current_win()
         vim.o.mouse = 'a'
     ]])
-    child.cmd("vertical new")
+    child.cmd("wincmd p")
     child.lua([[
         local pos = vim.api.nvim_win_get_position(vim.g.probe_win)
-        for _ = 1, 15 do
+        _G.wheel_down = function()
             vim.api.nvim_input_mouse('wheel', 'down', '', 0, pos[1] + 5, pos[2] + 4)
         end
     ]])
-    H.wait_child(child, [[_G.blank_rows(vim.g.probe_win) == 8]])
+    for _ = 1, 15 do
+        child.lua([[_G.wheel_down()]])
+        child.cmd("redraw")
+    end
+    eq(child.lua_get([[_G.blank_rows(vim.g.probe_win)]]), 8)
     eq(child.lua_get([[vim.api.nvim_get_current_win() ~= vim.g.probe_win]]), true)
 end
 
